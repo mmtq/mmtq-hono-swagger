@@ -210,6 +210,8 @@ A route's security is determined in this order:
 3. Auth middleware applied with `app.use(pattern, ...)` on the app or any parent app it is mounted in. As in Hono, middleware only applies to routes registered after it (within the same file).
 4. The global `security` from the config.
 
+Auth that is checked inside the handler (for example `if (!session) throw ...`) cannot be seen by static analysis. Add `@security <scheme>` to that route, or `@public` for one that must stay open, such as a login endpoint.
+
 Hono's built-in `bearerAuth` (`hono/bearer-auth`), `jwt` (`hono/jwt`, including `jwt({ cookie: 'name' })`), `jwk` and `basicAuth` are detected without any configuration. A matching scheme from your config is reused, otherwise one is added. Protected operations automatically get a `401` response (disable with `documentUnauthorized: false`). When your app has an `app.onError` handler that answers a 401 with a JSON body, the `401` documents that body; otherwise it has no body. Override it per route with `@response 401 ...`. `validate` warns about any scheme name that is not defined.
 
 **better-auth example**
@@ -279,6 +281,8 @@ app.onError((err, c) => err instanceof AppError
 ```
 
 - **Helpers** (functions, static methods, class methods) are recognized when they receive the context `c`. If a helper is declared as returning a plain `Response`, its body is read instead.
+- **Status set with `c.status(201)`** before `c.json(...)` is used when it is in the same block as the response and no status is passed to `c.json`.
+- **Validator hooks**: for `zValidator('json', Schema, (result, c) => { if (!result.success) return c.json({...}, 422) })` the hook's responses replace the generic 400.
 - **Generic interfaces and classes** (`ApiResponse<T>`, `Paginated<T>`, `c.json<ApiResponse<User>>(...)`, `satisfies`) are documented with `T` filled in. Class instances are documented the way `JSON.stringify` outputs them: getters, methods and `#private` fields are left out, and `toJSON()` is respected.
 - **Thrown errors**: the status is read from `new AppError(404, ...)`, from subclasses (`super(404, ...)`) or from fields (`status = 404`). Errors thrown inside services the handler calls are found up to three calls deep. The body is whatever the closest `app.onError` returns for that status. Without `onError`, only `HTTPException` is documented (as text), because Hono answers every other error with a plain 500.
 - A thrown error whose status is only known at runtime, or one thrown deeper than three calls, is not documented. Add it with `@response 404 {ErrorSchema}`.

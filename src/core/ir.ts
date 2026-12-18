@@ -30,6 +30,8 @@ export interface IRRoute {
   responses: IRResponse[];
   /** What the app's `onError` answers for a 401 (the body of the automatic 401 on protected operations). */
   unauthorized?: IRResponse[];
+  /** A validator hook answers failed validation itself, so no generic 400 is added. */
+  validationHandled?: boolean;
   sourceFile: string;
   sourceLine: number;
   openapiOverride?: any;
@@ -71,6 +73,8 @@ export interface ValidationResult {
   diagnostics?: Diagnostic[];
   /** Entry mode only: how many apps the entry files serve (0 = no app found in the entry). */
   servedApps?: number;
+  /** Entry mode only: operations in routers that are never mounted into the served app, so they are left out. */
+  droppedOperations?: number;
 }
 
 export interface FlaggedRoute {

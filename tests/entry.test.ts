@@ -30,6 +30,8 @@ describe('entry mode: following imports from the entry', () => {
     expect(result.servedApps).toBe(1);
     const warning = result.diagnostics!.find(d => /never mounted/.test(d.message));
     expect(warning?.message).toMatch(/legacy\.routes\.ts:1/);
+    expect(warning?.message).toMatch(/1 operation\(s\) are left out/);
+    expect(result.droppedOperations).toBe(1);
   });
 
   it.each([
@@ -141,5 +143,15 @@ describe('entry detection and fallback (CLI / generate)', () => {
   it('warns about a missing configured entry', async () => {
     const { diagnostics } = await generate({ cwd: dir, config: config({ entry: 'src/nope.ts' }), write: false });
     expect(diagnostics.some(d => /Entry file not found/.test(d.message))).toBe(true);
+  });
+});
+
+describe('CI gate with routers that are left out', () => {
+  it('counts the operations behind an unmounted router, not just the one missing mount', async () => {
+    const { unresolvedPercent } = await import('../src/cli/report');
+    const resolved = Array.from({ length: 19 }, () => ({})) as any;
+    const percent = unresolvedPercent({ resolved, flagged: [], unresolved: [{} as any], droppedOperations: 15 });
+    expect(percent).toBeCloseTo((15 / 34) * 100, 5);
+    expect(unresolvedPercent({ resolved, flagged: [], unresolved: [{} as any] })).toBeCloseTo((1 / 20) * 100, 5);
   });
 });

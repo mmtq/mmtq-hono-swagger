@@ -35,6 +35,8 @@ export interface HandlerAnalysis {
   thrown?: ThrownError[];
   /** Security enforced by route-level middleware (e.g. `app.get('/me', requireAuth, handler)`) */
   security?: SecurityRequirement[];
+  /** A validator hook answers failed validation itself, so the generic 400 is not what the API sends. */
+  validationHandled?: boolean;
 }
 
 /** An error thrown with a known HTTP status. Turned into responses using the app's `onError` handler. */
@@ -73,7 +75,19 @@ export function analyzeHandlers(args: Node[], options: HandlerAnalysisOptions): 
     const node = unwrapExpression(item.node);
     if (Node.isCallExpression(node)) {
       const validator = extractValidator(node, { zod: options.zod, validatorNames: options.validatorNames });
-      if (validator) result.validators.push(validator);
+      if (validator) {
+        result.validators.push(validator);
+        const hook = validator.hook ? unwrapExpression(validator.hook) : undefined;
+        const hookFn = hook && (isFunctionLike(hook) ? hook : resolveFunction(hook));
+        if (hookFn) {
+          // The hook is `(result, c) => ...`: the context is its second parameter
+          const answers = collectResponses(hookFn, options, 1);
+          if (answers.length) {
+            result.responses.push(...answers);
+            result.validationHandled = true;
+          }
+        }
+      }
       continue;
     }
     if (isFunctionLike(node)) {
@@ -155,6 +169,22 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     return !!decl && Node.isParameterDeclaration(decl) && nodeKey(decl) === ctxKey;
   };
 
+  // `c.status(201); return c.json(body)`: the status set earlier in a block that also holds the response.
+  const statusSetBefore = (call: CallExpression): number[] | undefined => {
+    let found: number[] | undefined;
+    for (const other of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+      const callee = unwrapExpression(other.getExpression());
+      if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'status' || !isCtx(callee.getExpression())) continue;
+      const statement = other.getParent();
+      if (!statement || !Node.isExpressionStatement(statement) || statement.getEnd() > call.getStart()) continue;
+      const block = statement.getParent();
+      if (!block || !block.getDescendants().includes(call)) continue;
+      const statuses = statusesOf(other.getArguments()[0]);
+      if (statuses) found = statuses;
+    }
+    return found;
+  };
+
   for (const call of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
     const callee = unwrapExpression(call.getExpression());
     const args = call.getArguments();
@@ -193,7 +223,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     const method = callee.getName();
     switch (method) {
       case 'json': {
-        const statuses = statusesOf(args[1]) ?? [200];
+        const statuses = statusesOf(args[1]) ?? statusSetBefore(call) ?? [200];
         // c.json<ApiResponse<User>>(...) documents the declared type, not the literal's narrower type
         const typeArg = call.getTypeArguments()[0];
         const jsonSchema = !infer ? undefined : typeArg ? safeTypeToSchema(typeArg) : args[0] ? safeTypeToSchema(args[0]) : undefined;
@@ -209,7 +239,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       }
       case 'text':
       case 'html': {
-        for (const status of statusesOf(args[1]) ?? [200]) {
+        for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: { jsonSchema: { type: 'string' }, isAnonymous: true },
@@ -221,7 +251,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       }
       case 'body': {
         const isNull = args[0] && unwrapExpression(args[0]).getKind() === SyntaxKind.NullKeyword;
-        for (const status of statusesOf(args[1]) ?? [200]) {
+        for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: { type: 'string', format: 'binary' }, isAnonymous: true },
@@ -356,10 +386,11 @@ const MAX_THROW_DEPTH = 3;
  * Errors with a known status thrown by a handler, or by the functions it calls (services, guards, ...) up to a
  * few levels deep: `throw new HTTPException(404)`, `throw new AppError(404, 'x')`, `throw new NotFoundError()`.
  */
-export function collectThrownErrors(fn: Node, depth = 0, visited = new Set<string>()): ThrownError[] {
+export function collectThrownErrors(fn: Node, depth = 0, visited = new Map<string, number>()): ThrownError[] {
   const key = nodeKey(fn);
-  if (visited.has(key)) return [];
-  visited.add(key);
+  // A function reached first through a deep chain must still be followed when the handler also calls it directly.
+  if ((visited.get(key) ?? Infinity) <= depth) return [];
+  visited.set(key, depth);
   const out: ThrownError[] = [];
 
   for (const statement of fn.getDescendantsOfKind(SyntaxKind.ThrowStatement)) {

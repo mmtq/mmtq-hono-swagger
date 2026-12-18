@@ -495,9 +495,13 @@ class HonoRouteExtractor {
     if (this.options.entryFiles) {
       const orphans = [...appIds].filter(id => !reachable.has(id));
       if (orphans.length && roots.length) {
+        const countOf = (id: string) => this.routes.filter(r => r.appId === id).reduce((n, r) => n + r.methods.length * r.paths.length, 0);
+        const dropped = orphans.reduce((n, id) => n + countOf(id), 0);
+        this.result.droppedOperations = dropped;
+        const named = orphans.map(id => `${this.describeApp(id)} (${countOf(id)})`).join(', ');
         this.diagnostics.push({
           level: 'warning',
-          message: `${orphans.length === 1 ? 'A router is' : `${orphans.length} routers are`} never mounted into the app served from the entry, so ${orphans.length === 1 ? 'it is' : 'they are'} not documented: ${orphans.map(id => this.describeApp(id)).join(', ')}`
+          message: `${orphans.length === 1 ? 'A router is' : `${orphans.length} routers are`} never mounted into the app served from the entry, so ${dropped} operation(s) are left out of the spec: ${named}`
         });
       }
     } else {
@@ -667,7 +671,8 @@ class HonoRouteExtractor {
           deprecated: hints.deprecated,
           security: hints.security ?? analysis.security ?? item.middlewareSecurity,
           openapiOverride: hints.override,
-          unauthorized: this.unauthorizedResponses(item.errorHandlerApp)
+          unauthorized: this.unauthorizedResponses(item.errorHandlerApp),
+          validationHandled: analysis.validationHandled
         };
         for (const validator of analysis.validators) {
           switch (validator.target) {

@@ -35,6 +35,8 @@ export function printDiagnostics(diagnostics: Diagnostic[], verbose = false): vo
 }
 
 export function unresolvedPercent(scan: ValidationResult): number {
-  const total = scan.resolved.length + scan.unresolved.length;
-  return total === 0 ? 0 : (scan.unresolved.length / total) * 100;
+  // One unresolved mount can hide many operations: count the larger of the two so the CI gate sees the real loss
+  const missing = Math.max(scan.unresolved.length, scan.droppedOperations ?? 0);
+  const total = scan.resolved.length + missing;
+  return total === 0 ? 0 : (missing / total) * 100;
 }

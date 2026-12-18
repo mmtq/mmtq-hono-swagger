@@ -174,7 +174,7 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
     }
 
     const validated = route.requestBody || route.querySchema || route.headerSchema || route.paramSchema || route.cookieSchema;
-    if (validated && config.validationErrorResponse !== false && !operation.responses['400']) {
+    if (validated && !route.validationHandled && config.validationErrorResponse !== false && !operation.responses['400']) {
       operation.responses['400'] = {
         description: 'Bad Request (validation error)',
         content: { 'application/json': { schema: (config.validationErrorResponse ?? (config.zodMajor && config.zodMajor >= 4 ? ZOD4_VALIDATION_ERROR_SCHEMA : DEFAULT_VALIDATION_ERROR_SCHEMA)) as any } }

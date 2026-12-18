@@ -217,3 +217,70 @@ describe('automatic responses on protected and validated routes', () => {
     expect(Object.keys(body(undefined))).toEqual(['name', 'issues']);
   });
 });
+
+describe('status set with c.status() and errors found through shared helpers', () => {
+  const { doc } = scan({
+    'src/lib/response.ts': LIB,
+    'src/app.ts': `
+      import { Hono } from 'hono';
+      import { HTTPException } from 'hono/http-exception';
+      const app = new Hono();
+      app.post('/made', (c) => { c.status(201); return c.json({ id: '1' }); });
+      app.get('/branch', (c) => {
+        if (!c.req.query('x')) { c.status(404); return c.json({ error: 'none' }); }
+        return c.json({ id: '1' });
+      });
+      app.get('/explicit', (c) => { c.status(202); return c.json({ id: '1' }, 201); });
+
+      function requireDoc(id: string) { if (!id) throw new HTTPException(404, { message: 'Doc' }); return { id }; }
+      function loadDoc(id: string) { return requireDoc(id); }
+      function ownerOf(id: string) { return loadDoc(id).id; }
+      function assertCanEdit(id: string) { if (ownerOf(id) !== 'me') throw new HTTPException(403, { message: 'no' }); }
+      app.put('/docs/:id', (c) => { assertCanEdit('1'); return c.json(loadDoc('1')); });
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+
+  it('uses c.status() set earlier in the same block as the response', () => {
+    expect(Object.keys(doc.paths['/made'].post.responses)).toEqual(['201']);
+  });
+
+  it('does not leak a status set inside a branch to the code after it', () => {
+    expect(Object.keys(doc.paths['/branch'].get.responses).sort()).toEqual(['200', '404']);
+  });
+
+  it('prefers the status passed to c.json() over c.status()', () => {
+    expect(Object.keys(doc.paths['/explicit'].get.responses)).toEqual(['201']);
+  });
+
+  it('finds an error that a handler reaches both directly and through a deeper call', () => {
+    expect(Object.keys(doc.paths['/docs/{id}'].put.responses)).toEqual(expect.arrayContaining(['200', '403', '404']));
+  });
+});
+
+describe('zValidator hooks', () => {
+  const { doc } = scan({
+    'src/app.ts': `
+      import { Hono } from 'hono';
+      import { z } from 'zod';
+      import { zValidator } from '@hono/zod-validator';
+      const Body = z.object({ name: z.string() });
+      const app = new Hono();
+      app.post('/hooked', zValidator('json', Body, (result, c) => {
+        if (!result.success) return c.json({ errors: ['bad'] }, 422);
+      }), (c) => c.json({ ok: true }, 201));
+      app.post('/plain', zValidator('json', Body), (c) => c.json({ ok: true }, 201));
+      const log = (_r: unknown) => {};
+      app.post('/silent', zValidator('json', Body, (result) => { log(result); }), (c) => c.json({ ok: true }, 201));
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+
+  it('documents what the hook answers instead of the generic 400', () => {
+    expect(Object.keys(doc.paths['/hooked'].post.responses).sort()).toEqual(['201', '422']);
+    expect(json(doc, '/hooked', 422, 'post').properties.errors).toBeDefined();
+  });
+
+  it('keeps the generic 400 without a hook, or when the hook answers nothing', () => {
+    expect(Object.keys(doc.paths['/plain'].post.responses).sort()).toEqual(['201', '400']);
+    expect(Object.keys(doc.paths['/silent'].post.responses).sort()).toEqual(['201', '400']);
+  });
+});

@@ -15,6 +15,8 @@ export type ValidatorTarget = 'json' | 'query' | 'header' | 'param' | 'form' | '
 export interface ExtractedValidator {
   target: ValidatorTarget;
   schema: IRSchema;
+  /** The hook passed as the third argument, `zValidator('json', Schema, (result, c) => ...)`. */
+  hook?: Node;
 }
 
 export interface ValidatorExtractOptions {
@@ -54,13 +56,15 @@ export function extractValidator(
       jsonSchema: schema,
       zodExpression: match.schemaNode.getText(),
       isAnonymous: true
-    }
+    },
+    hook: match.hookNode
   };
 }
 
 interface ValidatorMatch {
   targetNode: Node;
   schemaNode: Node;
+  hookNode?: Node;
 }
 
 function matchValidatorCall(callExpr: CallExpression, names: Set<string>, depth: number): ValidatorMatch | undefined {
@@ -70,7 +74,7 @@ function matchValidatorCall(callExpr: CallExpression, names: Set<string>, depth:
 
   if (getCalleeNames(callee).some(n => names.has(n))) {
     if (args.length < 2) return undefined;
-    return { targetNode: args[0], schemaNode: args[1] };
+    return { targetNode: args[0], schemaNode: args[1], hookNode: args[2] };
   }
 
   // User-defined wrapper around a validator: map the wrapper's parameters to the call arguments
@@ -94,7 +98,11 @@ function matchValidatorCall(callExpr: CallExpression, names: Set<string>, depth:
   for (const inner of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
     const innerMatch = matchValidatorCall(inner, names, depth + 1);
     if (innerMatch) {
-      return { targetNode: substitute(innerMatch.targetNode), schemaNode: substitute(innerMatch.schemaNode) };
+      return {
+        targetNode: substitute(innerMatch.targetNode),
+        schemaNode: substitute(innerMatch.schemaNode),
+        hookNode: innerMatch.hookNode ? substitute(innerMatch.hookNode) : undefined
+      };
     }
   }
   return undefined;

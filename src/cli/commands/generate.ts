@@ -16,7 +16,10 @@ export async function generateAction(options: GenerateCommandOptions = {}) {
   const { scan, document, diagnostics } = scanWithConfig(config);
 
   const operations = Object.values(document.paths).reduce((n, item) => n + Object.keys(item ?? {}).length, 0);
-  console.log(`Found ${scan.resolved.length} route(s) -> ${operations} operation(s), ${Object.keys(document.components?.schemas ?? {}).length} schema(s).`);
+  console.log(
+    `Found ${scan.resolved.length} route(s) -> ${operations} operation(s), ${Object.keys(document.components?.schemas ?? {}).length} schema(s)` +
+      (scan.droppedOperations ? `; ${scan.droppedOperations} operation(s) left out (see warnings).` : '.')
+  );
   printUnresolved(scan);
   printDiagnostics(diagnostics, options.verbose);
 
