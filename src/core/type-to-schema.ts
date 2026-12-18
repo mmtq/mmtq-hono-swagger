@@ -1,4 +1,5 @@
 import { Node, Type, ts } from 'ts-morph';
+import { NULL_SCHEMA, makeNullable } from './nullable';
 
 /**
  * Converts the TypeScript type of an expression to an OpenAPI 3.0 schema, following JSON serialization
@@ -13,7 +14,7 @@ export function typeToSchema(type: Type, location: Node, maxDepth = 8): any {
 function convert(type: Type, location: Node, depth: number, maxDepth: number, seen: Set<Type>): any {
   if (depth > maxDepth) return {};
   if (type.isAny() || type.isUnknown()) return {};
-  if (type.isNull()) return { nullable: true, enum: [null] };
+  if (type.isNull()) return { ...NULL_SCHEMA };
   if (type.isUndefined() || type.isVoid() || type.isNever()) return {};
 
   if (type.isStringLiteral()) return { type: 'string', enum: [type.getLiteralValue()] };
@@ -49,7 +50,7 @@ function convert(type: Type, location: Node, depth: number, maxDepth: number, se
       const distinct = dedupe(parts);
       schema = distinct.length === 1 ? distinct[0] : { anyOf: distinct };
     }
-    if (nullable) schema = Object.keys(schema).length ? { ...schema, nullable: true } : schema;
+    if (nullable) schema = makeNullable(schema);
     return schema;
   }
 

@@ -185,3 +185,35 @@ describe('thrown errors and app.onError', () => {
     expect(json(nested, '/y', 404)).toEqual({ type: 'object', properties: { error: { type: 'string' } }, required: ['error'] });
   });
 });
+
+describe('automatic responses on protected and validated routes', () => {
+  const app = `
+    import { Hono } from 'hono';
+    import { z } from 'zod';
+    import { zValidator } from '@hono/zod-validator';
+    const app = new Hono();
+    app.onError((err, c) => c.json({ success: false as const, message: err.message, code: 'ERR' }, 401));
+    /** @security Bearer */
+    app.get('/secret', (c) => c.json({ ok: true }));
+    app.post('/items', zValidator('json', z.object({ name: z.string() })), (c) => c.json({ ok: true }));
+    export default app;`;
+  const assemble = { securitySchemes: { Bearer: { type: 'http' as const, scheme: 'bearer' } } };
+
+  it('the 401 carries the body the app\'s onError answers', () => {
+    const { doc } = scan({ 'src/app.ts': app }, { entry: 'src/app.ts', assemble });
+    expect(doc.paths['/secret'].get.responses['401'].content['application/json'].schema.properties.code).toEqual({ type: 'string' });
+  });
+
+  it('the 401 has no body when there is no onError', () => {
+    const { doc } = scan({ 'src/app.ts': app.replace(/app\.onError.*\n/, '') }, { entry: 'src/app.ts', assemble });
+    expect(doc.paths['/secret'].get.responses['401']).toEqual({ description: 'Unauthorized' });
+  });
+
+  it('the validation error body follows the Zod major: Zod 4 sends { name, message }, Zod 3 adds issues', () => {
+    const body = (zodMajor?: number) => scan({ 'src/app.ts': app.replace(/app\.onError.*\n/, '') }, { entry: 'src/app.ts', assemble: { ...assemble, zodMajor } })
+      .doc.paths['/items'].post.responses['400'].content['application/json'].schema.properties.error.properties;
+    expect(Object.keys(body(4))).toEqual(['name', 'message']);
+    expect(Object.keys(body(3))).toEqual(['name', 'issues']);
+    expect(Object.keys(body(undefined))).toEqual(['name', 'issues']);
+  });
+});

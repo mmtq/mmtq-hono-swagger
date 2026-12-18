@@ -1,6 +1,6 @@
 {
   "name": "hono-swagger",
-  "version": "1.0.0-rc.3",
+  "version": "1.0.0-rc.4",
   "description": "Generate OpenAPI and Swagger UI for Hono at build time, straight from your Zod schemas and routes. No runtime cost, no route rewrites.",
   "repository": {
     "type": "git",
@@ -33,7 +33,14 @@
     "LICENSE"
   ],
   "bin": {
-    "hono-swagger": "./dist/cli/index.js"
+    "hono-swagger": "dist/cli/index.js"
+  },
+  "typesVersions": {
+    "*": {
+      "helpers": [
+        "dist/helpers/index.d.ts"
+      ]
+    }
   },
   "exports": {
     ".": {
@@ -69,12 +76,12 @@
   },
   "devDependencies": {
     "@hono/node-server": "^1.11.4",
-    "@hono/zod-validator": "^0.2.2",
+    "@hono/zod-validator": "^0.9.1",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^20.14.9",
     "drizzle-orm": "^0.45.4",
     "drizzle-zod": "^0.8.3",
-    "hono": "^4.4.12",
+    "hono": "^4.11.2",
     "typescript": "^5.5.3",
     "vitest": "^2.0.1"
   },

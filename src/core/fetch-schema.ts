@@ -46,7 +46,19 @@ export async function fetchOpenApiSchema(options: FetchSchemaOptions): Promise<a
   if (response.status === 401 || response.status === 403) {
     throw new FetchSchemaError(`${options.url} returned ${response.status}. Pass credentials with --header, e.g. --header "Cookie: better-auth.session_token=..."`);
   }
-  if (!response.ok) throw new FetchSchemaError(`${options.url} returned ${response.status} ${response.statusText}.`);
+  if (!response.ok) {
+    const body = (await response.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300);
+    const needsMigration = /migrat|no such table|schema mismatch|missing tables?/i.test(body);
+    throw new FetchSchemaError(
+      `${options.url} returned ${response.status} ${response.statusText}.` +
+        (body ? ` The server said: ${body}` : '') +
+        (needsMigration
+          ? ' better-auth\'s database tables look missing: create them first (for example `npx @better-auth/cli migrate`).'
+          : response.status >= 500
+            ? ' Check the server log. If better-auth\'s database tables have not been created yet, run `npx @better-auth/cli migrate`.'
+            : ' Check the server log.')
+    );
+  }
 
   const text = await response.text();
   let doc: any;

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.0-rc.4
+
+- `apiDocs({ file })` answers 503 with a message pointing at `hono-swagger generate` when the file does not exist yet, instead of a bare 500.
+- `auth-schema` also suggests `npx @better-auth/cli migrate` on any 500, since a custom `onError` can hide better-auth's own message.
+
+### Fixed
+- A `swaggerUi.specs` entry whose `file` is missing is now left out of the Swagger UI selector (it used to be listed and 404 when selected). With no usable extra spec the page has no selector.
+- `watch` no longer publishes a spec that has lost routes because a file was caught mid-save: when a route that resolved before can no longer be resolved, the previous docs are kept and the problem is printed. It also waits for a file write to finish before scanning.
+- The automatic `401` on protected operations now documents the body your `app.onError` handler returns for a 401 (it had no body).
+- The automatic `400` follows your Zod version: Zod 4 sends `{ name, message }`, Zod 3 also has `issues`.
+- `z.null()`, `A | null` unions and TypeScript `null` types are written as valid OpenAPI 3.0: `nullable` always has a `type`, and a Zod `string | null` is the string schema with `nullable: true`. Strict validators such as Redocly accept them. A value TypeScript infers as plain `null` (for example `{ note: null }` in an untyped object) stays null-only, so annotate its type.
+- `auth-schema` quotes what the server answered on errors and recognizes better-auth's missing database tables (run `npx @better-auth/cli migrate`).
+- Types for `hono-swagger/helpers` resolve under the legacy `moduleResolution: "node"` (`typesVersions`).
+
+### Changed
+- `package.json` `bin` path without the leading `./` (newer npm warned about it).
+
 ## 1.0.0-rc.3
 
 ### Renamed

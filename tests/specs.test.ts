@@ -66,9 +66,16 @@ describe('swaggerUi.specs: a definition selector next to your API (better-auth)'
     expect(page()).not.toContain('standalone-preset');
   });
 
-  it('a missing file is a warning (and the entry still appears), never a crash', async () => {
-    const { diagnostics } = await run({ specs: [{ name: 'Better Auth', file: 'nope.json' }] });
-    expect(diagnostics.some(d => d.level === 'warning' && /nope\.json was not found/.test(d.message) && /auth-schema/.test(d.message))).toBe(true);
+  it('a missing file is a warning and is left out of the selector (it would 404), never a crash', async () => {
+    const { diagnostics } = await run({ specs: [{ name: 'Better Auth', file: 'nope.json' }, { name: 'Local', url: '/local.json' }] });
+    expect(diagnostics.some(d => d.level === 'warning' && /nope\.json was not found/.test(d.message) && /left out of the selector/.test(d.message) && /auth-schema/.test(d.message))).toBe(true);
+    expect(uiConfig(page()).urls).toEqual([{ name: 'My API', url: 'openapi.json' }, { name: 'Local', url: '/local.json' }]);
+  });
+
+  it('with only missing files there is no selector at all', async () => {
+    await run({ specs: [{ name: 'Better Auth', file: 'nope.json' }] });
+    expect(uiConfig(page()).urls).toBeUndefined();
+    expect(page()).not.toContain('standalone-preset');
   });
 
   it('refuses to overwrite a generated file', async () => {
@@ -122,9 +129,19 @@ describe('fetchOpenApiSchema (auth-schema)', () => {
   it.each([
     [404, '{}', /404.*openAPI\(\)/s],
     [401, '{}', /--header/],
-    [500, '{}', /500/]
+    [500, '{}', /500.*Check the server log/s]
   ])('explains HTTP %i', async (status, body, message) => {
     await expect(fetchOpenApiSchema({ url: 'http://x.test/s', fetchImpl: ok(body, status as number) })).rejects.toThrow(message as RegExp);
+  });
+
+  it('quotes what the server said and recognizes missing better-auth tables', async () => {
+    const body = JSON.stringify({ message: 'SchemaMismatchError: Missing tables user, session. Run npx auth migrate' });
+    await expect(fetchOpenApiSchema({ url: 'http://x.test/s', fetchImpl: ok(body, 500) })).rejects.toThrow(/The server said: .*Missing tables.*better-auth's database tables look missing.*migrate/s);
+  });
+
+  it('still points at migrate on a 500 whose body a custom onError has replaced', async () => {
+    const body = JSON.stringify({ success: false, message: 'Internal server error', code: 'INTERNAL' });
+    await expect(fetchOpenApiSchema({ url: 'http://x.test/s', fetchImpl: ok(body, 500) })).rejects.toThrow(/Internal server error.*@better-auth\/cli migrate/s);
   });
 
   it('explains an HTML page, JSON that is not OpenAPI, an unreachable server and a bad URL', async () => {

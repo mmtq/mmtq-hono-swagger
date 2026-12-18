@@ -14,6 +14,12 @@ export interface ApiDocsOptions {
   enabled?: boolean;
 }
 
+class MissingSpecError extends Error {
+  constructor(file: string) {
+    super(`The OpenAPI file "${file}" does not exist yet. Run \`hono-swagger generate\` first.`);
+  }
+}
+
 /**
  * Hono handler that serves the OpenAPI document (the `api-docs` switch).
  *
@@ -33,13 +39,25 @@ export const apiDocs = (options: ApiDocsOptions) => {
       value = typeof options.spec === 'function' ? await options.spec() : options.spec;
     } else {
       const fs = await import('node:fs/promises');
-      value = await fs.readFile(options.file!, 'utf-8');
+      try {
+        value = await fs.readFile(options.file!, 'utf-8');
+      } catch (error: any) {
+        if (error?.code === 'ENOENT') throw new MissingSpecError(options.file!);
+        throw error;
+      }
     }
     return (cached = typeof value === 'string' ? value : JSON.stringify(value));
   };
 
   return async (c: Context) => {
     if (!docsEnabled(options.enabled)) return c.notFound();
-    return c.body(await load(), 200, { 'content-type': 'application/json; charset=UTF-8' });
+    try {
+      return c.body(await load(), 200, { 'content-type': 'application/json; charset=UTF-8' });
+    } catch (error) {
+      if (error instanceof MissingSpecError) {
+        return c.json({ message: error.message }, 503);
+      }
+      throw error;
+    }
   };
 };

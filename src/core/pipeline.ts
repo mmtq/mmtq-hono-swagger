@@ -5,7 +5,7 @@ import type { Project, SourceFile } from 'ts-morph';
 import type { LoadedConfig } from '../config/loader';
 import { loadConfig, resolveConfig } from '../config/loader';
 import type { UserConfig } from '../config/schema';
-import { createProject, globFallback } from './project';
+import { createProject, detectZodMajor, globFallback } from './project';
 import type { ProjectSetup } from './project';
 import { extractRoutes } from '../adapters/hono/route-extractor';
 import { assembleOpenAPI, lintDocument } from './openapi-assembler';
@@ -67,7 +67,8 @@ export function buildFromProject(
     tags: config.tags,
     externalDocs: config.externalDocs,
     validationErrorResponse: config.validationErrorResponse,
-    documentUnauthorized: config.documentUnauthorized
+    documentUnauthorized: config.documentUnauthorized,
+    zodMajor: detectZodMajor(config.rootDir)
   }, {
     components: scan.components,
     detectedSecuritySchemes: scan.detectedSecuritySchemes
@@ -155,6 +156,10 @@ export function extraSpecFiles(config: LoadedConfig): { name: string; from: stri
     .map(spec => ({ name: spec.name, from: path.resolve(config.rootDir, spec.file!), file: path.basename(spec.file!) }));
 }
 
+function usableSpecFile(config: LoadedConfig, file: string): boolean {
+  return !RESERVED_OUTPUT_NAMES.has(path.basename(file)) && fs.existsSync(path.resolve(config.rootDir, file));
+}
+
 /** Problems with `swaggerUi.specs`: reported as warnings, they never stop the build. */
 function specDiagnostics(config: LoadedConfig): Diagnostic[] {
   const out: Diagnostic[] = [];
@@ -163,7 +168,7 @@ function specDiagnostics(config: LoadedConfig): Diagnostic[] {
     if (RESERVED_OUTPUT_NAMES.has(spec.file)) {
       out.push({ level: 'warning', message: `swaggerUi.specs "${spec.name}": ${shown} would overwrite a generated file; rename it (not ${[...RESERVED_OUTPUT_NAMES].join(', ')}).` });
     } else if (!fs.existsSync(spec.from)) {
-      out.push({ level: 'warning', message: `swaggerUi.specs "${spec.name}": ${shown} was not found, so it is missing from the selector. For better-auth, save it with \`hono-swagger auth-schema <url>\`.` });
+      out.push({ level: 'warning', message: `swaggerUi.specs "${spec.name}": ${shown} was not found, so it is left out of the selector. For better-auth, save it with \`hono-swagger auth-schema <url>\`.` });
     }
   }
   return out;
@@ -188,8 +193,10 @@ export function writeOutputs(document: OpenAPIV3.Document, config: LoadedConfig)
     }
     // A definition selector: yours first, then the extra specs
     const mine = primaryName ?? config.info.title;
-    const urls = specs?.length
-      ? [{ name: mine, url: specUrl }, ...specs.map(s => ({ name: s.name, url: s.url ?? path.basename(s.file!) }))]
+    // A `file` spec that is missing (or would overwrite a generated file) is dropped: it would 404 in the selector
+    const usable = (specs ?? []).filter(s => s.url || usableSpecFile(config, s.file!));
+    const urls = usable.length
+      ? [{ name: mine, url: specUrl }, ...usable.map(s => ({ name: s.name, url: s.url ?? path.basename(s.file!) }))]
       : undefined;
     written.push(writeSwaggerUi(outputDir, specUrl, { title: config.info.title, ...page, urls, primaryName: urls ? mine : undefined }));
   }

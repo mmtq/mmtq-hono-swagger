@@ -577,16 +577,28 @@ class HonoRouteExtractor {
    * (or for any status, when it passes `err.status` through). Without one, Hono answers an HTTPException with
    * its message as text and any other error with 500, so only HTTPExceptions are documented.
    */
+  private handledResponses(errorHandlerApp: string | undefined): ErrorHandlerResponse[] | undefined {
+    if (!errorHandlerApp) return undefined;
+    let handled = this.errorHandlerCache.get(errorHandlerApp);
+    if (!handled) {
+      handled = collectErrorHandlerResponses(this.errorHandlers.get(errorHandlerApp)!, this.handlerOptions());
+      this.errorHandlerCache.set(errorHandlerApp, handled);
+    }
+    return handled;
+  }
+
+  /** The body the app's `onError` returns for a 401 (what the automatic 401 on protected operations should show). */
+  private unauthorizedResponses(errorHandlerApp: string | undefined): IRResponse[] | undefined {
+    const handled = this.handledResponses(errorHandlerApp);
+    if (!handled) return undefined;
+    const exact = handled.filter(h => h.statuses !== 'any' && h.statuses.includes(401));
+    const matches = (exact.length ? exact : handled.filter(h => h.statuses === 'any')).filter(h => h.response.schema);
+    return matches.length ? matches.map(m => ({ ...m.response, statusCode: 401, description: 'Unauthorized' })) : undefined;
+  }
+
   private errorResponses(thrown: ThrownError[], errorHandlerApp: string | undefined): IRResponse[] {
     const out: IRResponse[] = [];
-    let handled: ErrorHandlerResponse[] | undefined;
-    if (errorHandlerApp) {
-      handled = this.errorHandlerCache.get(errorHandlerApp);
-      if (!handled) {
-        handled = collectErrorHandlerResponses(this.errorHandlers.get(errorHandlerApp)!, this.handlerOptions());
-        this.errorHandlerCache.set(errorHandlerApp, handled);
-      }
-    }
+    const handled = this.handledResponses(errorHandlerApp);
     for (const error of thrown) {
       for (const status of error.statuses) {
         if (!handled) {
@@ -654,7 +666,8 @@ class HonoRouteExtractor {
           tags: hints.tags ?? item.routerTags,
           deprecated: hints.deprecated,
           security: hints.security ?? analysis.security ?? item.middlewareSecurity,
-          openapiOverride: hints.override
+          openapiOverride: hints.override,
+          unauthorized: this.unauthorizedResponses(item.errorHandlerApp)
         };
         for (const validator of analysis.validators) {
           switch (validator.target) {

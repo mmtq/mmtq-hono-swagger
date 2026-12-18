@@ -245,3 +245,20 @@ function runtimeImports(file: SourceFile): string[] {
   });
   return out;
 }
+
+/** Major version of the `zod` the project uses (looked up from `rootDir` upwards), or undefined when it is not installed. */
+export function detectZodMajor(rootDir: string): number | undefined {
+  let dir = path.resolve(rootDir);
+  for (;;) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', 'zod', 'package.json'), 'utf8'));
+      const major = parseInt(String(pkg.version).split('.')[0], 10);
+      return Number.isFinite(major) ? major : undefined;
+    } catch {
+      /* not here */
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}

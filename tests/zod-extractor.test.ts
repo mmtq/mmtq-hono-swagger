@@ -71,6 +71,20 @@ describe('Zod extractor', () => {
     expect(schema.properties.b).toEqual({ type: 'string', enum: ['x', 'y'], nullable: true });
   });
 
+  it('writes z.null() and unions with null so that OpenAPI 3.0 validators accept them', () => {
+    const { schema } = convert(`const schema = z.object({
+      only: z.null(),
+      coupon: z.union([z.string().length(8), z.null()]),
+      either: z.string().or(z.null()),
+      many: z.union([z.string(), z.number(), z.null()])
+    });`);
+    // `nullable` always comes with a `type`; "string | null" is the string schema marked nullable
+    expect(schema.properties.only).toEqual({ type: 'string', nullable: true, enum: [null] });
+    expect(schema.properties.coupon).toEqual({ type: 'string', minLength: 8, maxLength: 8, nullable: true });
+    expect(schema.properties.either).toEqual({ type: 'string', nullable: true });
+    expect(schema.properties.many.anyOf).toHaveLength(3);
+  });
+
   it('handles extend/merge/pick/omit/partial/required/strict', () => {
     const { schema } = convert(`
       const Base = z.object({ id: z.string(), name: z.string(), age: z.number().optional() });

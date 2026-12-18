@@ -103,6 +103,13 @@ describe('runtime switches (like springdoc.swagger-ui.enabled / api-docs.enabled
       expect(await res.text()).not.toContain('secret');
     });
 
+    it('a spec file that does not exist yet is a 503 that says to run generate, not a bare 500', async () => {
+      const app = new Hono().get('/openapi.json', apiDocs({ file: path.join(dir, 'missing.json'), enabled: true }));
+      const res = await call(app, '/openapi.json');
+      expect(res.status).toBe(503);
+      expect(await res.text()).toMatch(/hono-swagger generate/);
+    });
+
     it('the two flags are independent: UI off with the document on, and the reverse', async () => {
       env('production');
       const app = new Hono()

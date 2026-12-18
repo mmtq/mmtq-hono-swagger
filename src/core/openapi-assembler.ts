@@ -14,6 +14,8 @@ export interface AssembleConfig {
   validationErrorResponse?: false | Record<string, any>;
   /** Add a 401 response to operations that require authentication. Default true. */
   documentUnauthorized?: boolean;
+  /** Major version of the project's `zod` (3 or 4): Zod 4 serializes a ZodError as `{ name, message }`, Zod 3 adds `issues`. */
+  zodMajor?: number;
 }
 
 export interface AssembleExtras {
@@ -36,7 +38,24 @@ const HTTP_STATUS_TEXT: Record<string, string> = {
   '1XX': 'Informational', '2XX': 'Success', '3XX': 'Redirection', '4XX': 'Client Error', '5XX': 'Server Error', 'DEFAULT': 'Unexpected error'
 };
 
-/** Default error body of @hono/zod-validator: `{ success: false, error: ZodError }` */
+/**
+ * Default error body of @hono/zod-validator: `{ success: false, error: ZodError }`.
+ * `ZodError` is serialized with `JSON.stringify`: Zod 4 only emits `name` and `message` (a JSON string of the issues).
+ */
+export const ZOD4_VALIDATION_ERROR_SCHEMA = {
+  type: 'object',
+  properties: {
+    success: { type: 'boolean', enum: [false] },
+    error: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', example: 'ZodError' },
+        message: { type: 'string', description: 'The issues, as a JSON string' }
+      }
+    }
+  }
+};
+
 export const DEFAULT_VALIDATION_ERROR_SCHEMA = {
   type: 'object',
   properties: {
@@ -158,14 +177,15 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
     if (validated && config.validationErrorResponse !== false && !operation.responses['400']) {
       operation.responses['400'] = {
         description: 'Bad Request (validation error)',
-        content: { 'application/json': { schema: (config.validationErrorResponse ?? DEFAULT_VALIDATION_ERROR_SCHEMA) as any } }
+        content: { 'application/json': { schema: (config.validationErrorResponse ?? (config.zodMajor && config.zodMajor >= 4 ? ZOD4_VALIDATION_ERROR_SCHEMA : DEFAULT_VALIDATION_ERROR_SCHEMA)) as any } }
       };
     }
 
     const effectiveSecurity = operation.security ?? doc.security;
     const requiresAuth = !!effectiveSecurity && effectiveSecurity.length > 0 && effectiveSecurity.every(r => Object.keys(r).length > 0);
     if (requiresAuth && config.documentUnauthorized !== false && !operation.responses['401']) {
-      operation.responses['401'] = { description: 'Unauthorized' };
+      // The body is what the app's onError answers for a 401, when that is known
+      operation.responses['401'] = (route.unauthorized?.length && buildResponses(route.unauthorized, doc)['401']) || { description: 'Unauthorized' };
     }
 
     let finalOperation = operation;

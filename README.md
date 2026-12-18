@@ -8,10 +8,10 @@ Stop manually maintaining duplicate OpenAPI metadata! `hono-swagger` is a CLI to
 
 ## Features
 
-- 🚀 **Zero Runtime Overhead**: The documentation generation happens entirely at build-time. Your production Hono application isn't bloated with reflection or metadata-generation logic.
-- 🧘 **Single Source of Truth**: Your actual Hono routes, Zod schemas, and JSDoc comments are the only source of truth. No need to wrap your routes in `describeRoute()` objects.
-- 🛡️ **Type-Safe Responses**: The lightweight `typed()` helper guarantees that your route handlers actually return the data shape declared in your Zod schemas.
-- 🎨 **Built-in Swagger UI**: Effortlessly serve the beautiful Swagger UI directly from your Hono app using our zero-dependency middleware.
+- **Zero Runtime Overhead**: The documentation generation happens entirely at build-time. Your production Hono application isn't bloated with reflection or metadata-generation logic.
+- **Single Source of Truth**: Your actual Hono routes, Zod schemas, and JSDoc comments are the only source of truth. No need to wrap your routes in `describeRoute()` objects.
+- **Type-Safe Responses**: The lightweight `typed()` helper guarantees that your route handlers actually return the data shape declared in your Zod schemas.
+- **Built-in Swagger UI**: Effortlessly serve the beautiful Swagger UI directly from your Hono app using our zero-dependency middleware.
 
 ## Installation
 
@@ -152,7 +152,7 @@ app.get('/docs', swaggerUI({ url: '/docs/openapi.json', enabled: false }));
 ```
 
 - **`enabled` is optional and defaults to off when `NODE_ENV=production`**, on otherwise. An explicit `true` or `false` always wins, so a public API can opt in (`enabled: true`) and a staging server can opt in with its own flag, for example `enabled: process.env.EXPOSE_DOCS === 'true'`.
-- A disabled route answers exactly like a route that does not exist: `404`, and your `app.notFound` handler runs. The file is never read. One `[hono-swagger] ... is disabled because NODE_ENV=production` line is logged at startup when the default switched it off.
+- A disabled route answers exactly like a route that does not exist: `404`, and your `app.notFound` handler runs. The file is never read. One `[hono-swagger] ... is disabled because NODE_ENV=production` line per route is logged at startup when the default switched it off (so two lines when both are off).
 - The decision is made at runtime, when the server starts, so the same build output is safe to deploy anywhere.
 
 **At build time** the config has matching switches for what `generate` writes (both default to `true`, because `NODE_ENV` is often not set during a build):
@@ -210,7 +210,7 @@ A route's security is determined in this order:
 3. Auth middleware applied with `app.use(pattern, ...)` on the app or any parent app it is mounted in. As in Hono, middleware only applies to routes registered after it (within the same file).
 4. The global `security` from the config.
 
-Hono's built-in `bearerAuth` (`hono/bearer-auth`), `jwt` (`hono/jwt`, including `jwt({ cookie: 'name' })`), `jwk` and `basicAuth` are detected without any configuration. A matching scheme from your config is reused, otherwise one is added. Protected operations automatically get a `401` response (disable with `documentUnauthorized: false`). `validate` warns about any scheme name that is not defined.
+Hono's built-in `bearerAuth` (`hono/bearer-auth`), `jwt` (`hono/jwt`, including `jwt({ cookie: 'name' })`), `jwk` and `basicAuth` are detected without any configuration. A matching scheme from your config is reused, otherwise one is added. Protected operations automatically get a `401` response (disable with `documentUnauthorized: false`). When your app has an `app.onError` handler that answers a 401 with a JSON body, the `401` documents that body; otherwise it has no body. Override it per route with `@response 401 ...`. `validate` warns about any scheme name that is not defined.
 
 **better-auth example**
 
@@ -289,7 +289,7 @@ better-auth's own routes (`/api/auth/sign-in/email`, ...) are not Hono routes, a
 
 **1. Enable the plugin** in your better-auth setup: `plugins: [openAPI()]` (from `better-auth/plugins`).
 
-**2a. Offline (static docs):** save its schema once, with your dev server running (and again when you add or remove an auth plugin), and commit the file:
+**2a. Offline (static docs):** save its schema once, with your dev server running and better-auth's database tables created (`npx @better-auth/cli migrate`; without them the server answers `500`), and again when you add or remove an auth plugin. Commit the file:
 
 ```bash
 npx hono-swagger auth-schema http://localhost:3000/api/auth/open-api/generate-schema
@@ -306,7 +306,7 @@ export default defineConfig({
 });
 ```
 
-`generate` and `watch` stay offline: the build never needs a running server, a database or your auth module, so CI and deploys work. Keep the file outside `outputDir` (`clean` deletes that folder). A missing file is a warning, not a crash.
+`generate` and `watch` stay offline: the build never needs a running server, a database or your auth module, so CI and deploys work. Keep the file outside `outputDir` (`clean` deletes that folder). A missing file is a warning, not a crash, and its entry is left out of the selector.
 
 **2b. Live:** point at the endpoint instead. It works when the docs are served by your app (same origin):
 
@@ -345,7 +345,7 @@ app.get('/docs', swaggerUI({
 | `documentUnauthorized` | `true` | Add `401` to protected operations |
 | `validators` | `[]` | Extra function names that behave like `zValidator(target, schema)` |
 | `inferResponses` | `true` | Infer `c.json()` response schemas from TypeScript types |
-| `validationErrorResponse` | zod-validator's error shape | Schema of the automatic `400`, or `false` |
+| `validationErrorResponse` | zod-validator's error shape for your Zod version | Schema of the automatic `400`, or `false`. With Zod 4 the error is `{ name, message }`; with Zod 3 it also has `issues` |
 | `unresolvedThreshold` | `0` | Max % of unresolved routes for `validate --ci` / `generate --strict` |
 
 The config file can be `openapi.config.{ts,mts,cts,js,mjs,cjs,json}`. It may also export an (async) function returning the config. Use `--config <path>` to point at a different file.
@@ -366,10 +366,10 @@ const { document, diagnostics } = await generate({ write: false });
   Scans your codebase and writes the OpenAPI spec. It lists unresolved routes and warnings. `--strict` exits non-zero on warnings or when unresolved routes exceed `unresolvedThreshold`.
   
 - **`npx hono-swagger watch`**
-  Runs in the background, watching your TypeScript files for changes and automatically regenerating the docs. Perfect for local development!
+  Runs in the background, watching your TypeScript files for changes and automatically regenerating the docs. Perfect for local development! If an edit leaves a route that used to resolve unresolvable (a router file saved half-way, for example), it keeps the previous docs instead of publishing a spec without that route, and prints what could not be resolved.
   
 - **`npx hono-swagger validate [--ci]`**
-  Scans without writing files and reports unresolved routes, unsupported schemas, undefined security schemes, undeclared path parameters and broken `$ref`s. `--ci` exits non-zero when unresolved routes exceed `unresolvedThreshold`.
+  Scans without writing files and reports unresolved routes, unsupported schemas, undefined security schemes, undeclared path parameters and broken `$ref`s. `--ci` exits non-zero only when unresolved routes exceed `unresolvedThreshold`; warnings do not fail it (`generate --strict` also fails on warnings).
   
 - **`npx hono-swagger serve --port 8080 [--host 127.0.0.1]`**
   Spins up a lightweight static HTTP server specifically for hosting the generated Swagger UI (useful if you don't want to serve it directly through your Hono app).

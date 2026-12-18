@@ -1,3 +1,4 @@
+import { NULL_SCHEMA, isNullSchema, makeNullable, unionOf } from './nullable';
 import { Node, SyntaxKind } from 'ts-morph';
 import type { CallExpression, Type, TypeChecker } from 'ts-morph';
 import { typeToSchema } from './type-to-schema';
@@ -409,7 +410,7 @@ class Converter {
       case 'isoDate':
         return ok({ type: 'string', format: 'date' });
       case 'null':
-        return ok({ nullable: true, enum: [null] });
+        return ok({ ...NULL_SCHEMA });
       case 'undefined':
       case 'void':
         return ok({}, true);
@@ -456,7 +457,7 @@ class Converter {
       case 'union':
       case 'xor': {
         const options = this.listOf(args[0]);
-        return ok(options.length === 1 ? options[0] : { anyOf: options });
+        return ok(unionOf(options));
       }
       case 'discriminatedUnion': {
         // Zod 3: (key, [options]) ; Zod 4: (key, [options]) or ([options]) with inferred key
@@ -545,7 +546,7 @@ class Converter {
       case 'array':
         return { schema: { type: 'array', items: schema }, optional: false };
       case 'or':
-        return { schema: { anyOf: [schema, this.convert(args[0]).schema] }, optional: base.optional };
+        return { schema: unionOf([schema, this.convert(args[0]).schema]), optional: base.optional };
       case 'and':
         return { schema: mergeAllOf([schema, this.convert(args[0]).schema], this.ctx.registry), optional: base.optional };
       case 'element':
@@ -963,14 +964,6 @@ function withKeyword(schema: any, extra: Record<string, any>): any {
   return { ...schema, ...extra };
 }
 
-/** OpenAPI 3.0 has no `null` type: use `nullable: true`. */
-export function makeNullable(schema: any): any {
-  if (!schema || typeof schema !== 'object') return { nullable: true };
-  if (typeof schema.$ref === 'string') return { allOf: [schema], nullable: true };
-  if (Object.keys(schema).length === 0) return schema; // `any` already allows null
-  return { ...schema, nullable: true };
-}
-
 function applyBound(schema: any, type: string | undefined, kind: string, value: number): any {
   const extra: Record<string, any> = {};
   if (type === 'string') {
@@ -994,7 +987,7 @@ function applyBound(schema: any, type: string | undefined, kind: string, value: 
 
 function literalSchema(value: unknown, node: Node | undefined, converter: Converter): any {
   if (Array.isArray(value)) return enumOf(value as any[]);
-  if (value === null) return { nullable: true, enum: [null] };
+  if (value === null) return { ...NULL_SCHEMA };
   if (typeof value === 'string') return { type: 'string', enum: [value] };
   if (typeof value === 'number') return { type: Number.isInteger(value) ? 'integer' : 'number', enum: [value] };
   if (typeof value === 'boolean') return { type: 'boolean', enum: [value] };

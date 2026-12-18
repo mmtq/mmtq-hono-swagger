@@ -28,6 +28,8 @@ export interface IRRoute {
   paramSchema?: IRSchema;
   cookieSchema?: IRSchema;
   responses: IRResponse[];
+  /** What the app's `onError` answers for a 401 (the body of the automatic 401 on protected operations). */
+  unauthorized?: IRResponse[];
   sourceFile: string;
   sourceLine: number;
   openapiOverride?: any;

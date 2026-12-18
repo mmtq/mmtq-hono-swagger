@@ -12,6 +12,12 @@ export async function watchAction(options: GlobalOptions & { verbose?: boolean }
   const { project } = setup;
   const outputDir = path.resolve(config.rootDir, config.outputDir);
 
+  // Routes that could not be resolved in the last published docs. A route that is newly unresolvable usually means a
+  // file caught mid-edit (e.g. a router whose export is missing for a moment); publishing that would drop it from the docs.
+  let published: Set<string> | undefined;
+  const unresolvedKeys = (scan: { unresolved: { method: string; path: string; reason?: string }[] }) =>
+    scan.unresolved.map(r => `${r.method} ${r.path} ${r.reason ?? ''}`);
+
   const regenerate = () => {
     try {
       // Re-collects the files each time: in entry mode a change can add or drop imports
@@ -22,7 +28,14 @@ export async function watchAction(options: GlobalOptions & { verbose?: boolean }
         console.warn(`[${new Date().toLocaleTimeString()}] Syntax error in ${where}; keeping the previous docs.`);
         return;
       }
+      const keys = unresolvedKeys(scan);
+      if (published && keys.some(k => !published!.has(k))) {
+        console.warn(`[${new Date().toLocaleTimeString()}] Some routes can no longer be resolved; keeping the previous docs (it is probably a file saved mid-edit).`);
+        printUnresolved(scan);
+        return;
+      }
       writeOutputs(document, config);
+      published = new Set(keys);
       console.log(`[${new Date().toLocaleTimeString()}] Docs updated: ${scan.resolved.length} route(s).`);
       printUnresolved(scan);
       printDiagnostics(diagnostics, options.verbose);
@@ -46,7 +59,9 @@ export async function watchAction(options: GlobalOptions & { verbose?: boolean }
       `${path.relative(config.rootDir, outputDir).split(path.sep).join('/')}/**`
     ],
     ignoreInitial: true,
-    persistent: true
+    persistent: true,
+    // Editors write in several steps; wait until the file has settled so a half-written file is never scanned
+    awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 40 }
   });
 
   // Extra spec files shown in the selector (e.g. auth.openapi.json) are not source files, but changing one must regenerate
