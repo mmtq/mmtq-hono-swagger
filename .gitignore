@@ -3,6 +3,6 @@ dist
 pnpm-lock.yaml
 *.tgz
 example
-tests
+tests/.virtual
 
 openapi.config.ts

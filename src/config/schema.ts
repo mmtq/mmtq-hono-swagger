@@ -112,7 +112,7 @@ export const ConfigSchema = z.object({
    * written (the UI page is skipped too, it would have no document to show). The build-time counterpart of the
    * runtime `enabled` option of the `apiDocs()` and `swaggerUI()` helpers.
    */
-  apiDocs: z.object({ enabled: z.boolean().default(true) }).default({})
+  apiDocs: z.object({ enabled: z.boolean().default(true) }).prefault({})
 });
 
 export type Config = z.output<typeof ConfigSchema>;

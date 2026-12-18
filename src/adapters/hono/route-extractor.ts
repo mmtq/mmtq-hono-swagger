@@ -627,6 +627,8 @@ class HonoRouteExtractor {
       let cached = analysisCache.get(item.raw);
       if (!cached) {
         const hints = extractJSDocHints(item.raw.call, this.diagnostics);
+        // The docs routes of this package (and @hono/swagger-ui) never belong in the document they serve.
+        if (isDocsHandler(item.raw.handlers)) hints.ignore = true;
         const analysis = hints.ignore ? { validators: [], responses: [] } : analyzeHandlers(item.raw.handlers, this.handlerOptions());
         if (!hints.ignore && hints.responses?.length) analysis.responses.push(...this.jsdocResponses(item.raw.call, hints));
         cached = { analysis, hints };
@@ -835,3 +837,14 @@ export function extractPathParams(p: string): string[] {
   return variants[variants.length - 1].params;
 }
 
+const DOCS_HANDLERS = new Set(['apiDocs', 'swaggerUI']);
+
+/** `app.get('/docs', swaggerUI(...))` / `app.get('/docs/openapi.json', apiDocs(...))`: no `@openapi-ignore` needed. */
+function isDocsHandler(handlers: readonly Node[]): boolean {
+  return handlers.some((handler) => {
+    const node = unwrapExpression(handler);
+    if (!Node.isCallExpression(node)) return false;
+    const callee = unwrapExpression(node.getExpression());
+    return Node.isIdentifier(callee) && DOCS_HANDLERS.has(callee.getText());
+  });
+}

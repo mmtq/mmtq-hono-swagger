@@ -131,12 +131,10 @@ You can serve the generated docs directly from your Hono application with the in
 ```typescript
 import { apiDocs, swaggerUI } from '@mmtq/hono-swagger/helpers';
 
-// 1. The OpenAPI document
-/** @openapi-ignore */
+// 1. The OpenAPI document (the generator leaves apiDocs() / swaggerUI() routes out of the spec by itself)
 app.get('/docs/openapi.json', apiDocs({ file: './docs/openapi.json' }));
 
 // 2. The Swagger UI page
-/** @openapi-ignore */
 app.get('/docs', swaggerUI({ url: '/docs/openapi.json' }));
 ```
 
