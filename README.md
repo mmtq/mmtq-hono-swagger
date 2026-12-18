@@ -260,6 +260,87 @@ The same TypeScript-type fallback applies to any schema the generator cannot rea
 
 ### 7. Response helpers, envelopes and errors
 
+#### Start here: how a response gets documented
+
+The generator never runs your code. It reads it the way TypeScript does, and for every `return` in a handler it asks one question: *what type is this?* Everything below is just a different way of giving it that type. Start with the first way and move down only when you need to.
+
+**1. Return `c.json(...)`. Nothing extra to write.**
+
+```ts
+app.get('/products/:id', async (c) => {
+  const product = await findProduct(c.req.param('id'));   // Product | undefined
+  if (!product) return c.json({ message: 'Not found' }, 404);
+  return c.json(product);
+});
+```
+
+TypeScript knows `product` is a `Product` once the `undefined` case has returned, so the docs get a 200 with the `Product` shape and a 404 with `{ message: string }`. This is the right default for most routes.
+
+**2. Use your own response helper.** Most projects send every response through one function, so the envelope (`code`, `message`, `data`) is written once:
+
+```ts
+// lib/http.ts, written once
+export interface ApiResponseBody<T> { code: number; message: string; data: T | null }
+
+export const ApiResponse = <T>(c: Context, input: { code: ContentfulStatusCode; message: string; data?: T }) =>
+  c.json<ApiResponseBody<T>>({ code: input.code, message: input.message, data: input.data ?? null }, input.code);
+
+// in a route
+app.get('/products/:id', async (c) => {
+  const product = await getProduct(c.req.param('id'));   // throws NotFoundError (404) when missing
+  return ApiResponse(c, { code: 200, message: 'Product retrieved', data: product });
+});
+```
+
+The docs get a 200 whose body is `ApiResponseBody<Product>`: TypeScript fills in `T` from the `data` you pass, so every route gets its own correct body. The status comes from the `code` you pass (`code: 404` documents a 404). The 404 from `getProduct` is found because the service throws an error with a known status (see below).
+
+The one rule: let the helper return what `c.json(...)` returns. If you annotate it as returning `Response`, or cast it, the type is lost and the body shows as untyped.
+
+**3. Use `typed()` when you want a named schema.**
+
+```ts
+import { typed } from 'hono-swagger/helpers';
+
+const Product = z.object({ id: z.string(), name: z.string(), price: z.number() });
+
+app.get('/products/:id', async (c) => typed(c, Product, await getProduct(c.req.param('id'))));
+```
+
+With `c.json`, the body schema is written out inline wherever it is used. With `typed()` it appears once as `Product` and every route points to it, and TypeScript checks the data against the schema. At runtime `typed()` is exactly `c.json(data, status)`: it does not validate anything. Use it when you want a reusable name, or when a Zod schema already describes the response.
+
+**4. Add a `@response` comment when the generator cannot see it.**
+
+```ts
+/**
+ * @response 429 {RateLimitError} Too many requests
+ */
+app.post('/login', handler);
+```
+
+The generator cannot know about a status that is only computed while the server runs, or a response that middleware sends from `app.use(...)`. A comment states it explicitly.
+
+**Which one?** Use 1 or 2 by default. Open Swagger UI: if the shapes are right, you are done. If you want a schema to show up under a name, use 3. If a response is missing, use 4.
+
+If the generator cannot work out a type (for example the data is typed `any`), nothing breaks: that response is still listed with its status, with an empty body schema that means "any JSON".
+
+**Requests work differently.** A request is described by `zValidator`, because the generator reads that call:
+
+```ts
+// Not seen: the check happens inside the handler
+app.get('/products/:id', async (c) => {
+  const id = z.string().uuid().parse(c.req.param('id'));
+  ...
+});
+
+// Seen: the docs get the uuid format, and a 400 is added automatically
+app.get('/products/:id', zValidator('param', z.object({ id: z.string().uuid() })), async (c) => {
+  const { id } = c.req.valid('param');
+  ...
+});
+```
+
+Use `zValidator('json' | 'query' | 'param' | 'header' | 'form' | 'cookie', Schema)` for anything you want in the docs.
+
 Organized response code is documented without extra annotations:
 
 ```typescript
@@ -281,7 +362,8 @@ app.onError((err, c) => err instanceof AppError
 ```
 
 - **Helpers** (functions, static methods, class methods) are recognized when they receive the context `c`. If a helper is declared as returning a plain `Response`, its body is read instead.
-- **Status set with `c.status(201)`** before `c.json(...)` is used when it is in the same block as the response and no status is passed to `c.json`.
+- **Status set with `c.status(201)`** before `c.json(...)` is used when it is in the same block as the response and no status is passed to `c.json`. It is read only where `c.json`, `c.text`, `c.html` or `c.body` is called in that same function. For a helper such as `ok(c, data)`, pass the status to the helper instead (`ok(c, data, 201)`): the status the call passes is the one documented.
+- **Middleware responses** (a 403 from a role check, a 429 from a rate limiter) are documented for middleware passed on the route by name (`app.get('/x', requireAdmin, handler)`). For middleware created by a call (`requireRole('admin')`) or applied with `app.use(...)`, add `@response 403 {...}` to the routes it protects.
 - **Validator hooks**: for `zValidator('json', Schema, (result, c) => { if (!result.success) return c.json({...}, 422) })` the hook's responses replace the generic 400.
 - **Generic interfaces and classes** (`ApiResponse<T>`, `Paginated<T>`, `c.json<ApiResponse<User>>(...)`, `satisfies`) are documented with `T` filled in. Class instances are documented the way `JSON.stringify` outputs them: getters, methods and `#private` fields are left out, and `toJSON()` is respected.
 - **Thrown errors**: the status is read from `new AppError(404, ...)`, from subclasses (`super(404, ...)`) or from fields (`status = 404`). Errors thrown inside services the handler calls are found up to three calls deep. The body is whatever the closest `app.onError` returns for that status. Without `onError`, only `HTTPException` is documented (as text), because Hono answers every other error with a plain 500.

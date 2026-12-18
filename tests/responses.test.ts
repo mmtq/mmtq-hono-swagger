@@ -284,3 +284,70 @@ describe('zValidator hooks', () => {
     expect(Object.keys(doc.paths['/silent'].post.responses).sort()).toEqual(['201', '400']);
   });
 });
+
+describe('zValidator hooks on routes with several validators', () => {
+  const { doc } = scan({
+    'src/app.ts': `
+      import { Hono } from 'hono';
+      import { z } from 'zod';
+      import { zValidator } from '@hono/zod-validator';
+      import { HTTPException } from 'hono/http-exception';
+      const Body = z.object({ name: z.string() });
+      const Id = z.object({ id: z.string().uuid() });
+      const app = new Hono();
+      app.patch('/mixed/:id', zValidator('param', Id), zValidator('json', Body, (r, c) => {
+        if (!r.success) return c.json({ errors: ['bad'] }, 422);
+      }), (c) => c.json({ ok: true }));
+      app.post('/throws', zValidator('json', Body, (r) => {
+        if (!r.success) throw new HTTPException(422, { message: 'invalid' });
+      }), (c) => c.json({ ok: true }, 201));
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+
+  it('keeps the generic 400 for a validator that has no hook', () => {
+    expect(Object.keys(doc.paths['/mixed/{id}'].patch.responses).sort()).toEqual(['200', '400', '422']);
+  });
+
+  it('uses the error a hook throws instead of the generic 400', () => {
+    expect(Object.keys(doc.paths['/throws'].post.responses).sort()).toEqual(['201', '422']);
+  });
+});
+
+describe('helpers that take the status inside an options object', () => {
+  const { doc } = scan({
+    'src/lib/http.ts': `
+      import type { Context } from 'hono';
+      import type { ContentfulStatusCode, SuccessStatusCode } from 'hono/utils/http-status';
+      type Success = Extract<ContentfulStatusCode, SuccessStatusCode>;
+      export interface Body<T> { code: ContentfulStatusCode; message: string; data: T | null }
+      export interface PageBody<T> { code: Success; message: string; data: T[]; pagination: { total: number } }
+      export const ApiResponse = <T>(c: Context, { code, message, data = null }: { code: ContentfulStatusCode; message: string; data?: T | null }) =>
+        c.json<Body<T>>({ code, message, data }, code);
+      export const PaginatedApiResponse = <T>(c: Context, { code, message, items, total }: { code: Success; message: string; items: T[]; total: number }) =>
+        c.json<PageBody<T>>({ code, message, data: items, pagination: { total } }, code);`,
+    'src/app.ts': `
+      import { Hono } from 'hono';
+      import { ApiResponse, PaginatedApiResponse } from './lib/http';
+      interface Campus { id: string; name: string }
+      const app = new Hono();
+      app.get('/campuses', (c) => PaginatedApiResponse(c, { code: 200, message: 'ok', items: [] as Campus[], total: 0 }));
+      app.get('/campuses/:id', (c) => {
+        const campus = undefined as Campus | undefined;
+        if (!campus) return ApiResponse(c, { code: 404, message: 'Not found' });
+        return ApiResponse(c, { code: 200, message: 'ok', data: campus });
+      });
+      app.post('/campuses', (c) => ApiResponse(c, { code: 201, message: 'created', data: { id: '1', name: 'x' } as Campus }));
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+
+  it('documents the status the call passes, not every status the helper accepts', () => {
+    expect(Object.keys(doc.paths['/campuses'].get.responses)).toEqual(['200']);
+    expect(Object.keys(doc.paths['/campuses'].post.responses)).toEqual(['201']);
+    expect(Object.keys(doc.paths['/campuses/{id}'].get.responses).sort()).toEqual(['200', '404']);
+  });
+
+  it('keeps the body schema of each branch', () => {
+    expect(json(doc, '/campuses', 200).properties.pagination).toBeDefined();
+    expect(json(doc, '/campuses/{id}', 200).properties.data).toBeDefined();
+  });
+});

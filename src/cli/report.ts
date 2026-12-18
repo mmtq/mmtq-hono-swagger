@@ -36,7 +36,9 @@ export function printDiagnostics(diagnostics: Diagnostic[], verbose = false): vo
 
 export function unresolvedPercent(scan: ValidationResult): number {
   // One unresolved mount can hide many operations: count the larger of the two so the CI gate sees the real loss
-  const missing = Math.max(scan.unresolved.length, scan.droppedOperations ?? 0);
+  // Unmounted routers only hide operations when a .route() mount could not be resolved; otherwise they are unused code
+  const failedMount = scan.unresolved.some(r => r.method === 'route');
+  const missing = failedMount ? Math.max(scan.unresolved.length, scan.droppedOperations ?? 0) : scan.unresolved.length;
   const total = scan.resolved.length + missing;
   return total === 0 ? 0 : (missing / total) * 100;
 }

@@ -150,8 +150,16 @@ describe('CI gate with routers that are left out', () => {
   it('counts the operations behind an unmounted router, not just the one missing mount', async () => {
     const { unresolvedPercent } = await import('../src/cli/report');
     const resolved = Array.from({ length: 19 }, () => ({})) as any;
-    const percent = unresolvedPercent({ resolved, flagged: [], unresolved: [{} as any], droppedOperations: 15 });
+    const percent = unresolvedPercent({ resolved, flagged: [], unresolved: [{ method: 'route' } as any], droppedOperations: 15 });
     expect(percent).toBeCloseTo((15 / 34) * 100, 5);
     expect(unresolvedPercent({ resolved, flagged: [], unresolved: [{} as any] })).toBeCloseTo((1 / 20) * 100, 5);
+  });
+});
+
+describe('unmounted routers that are just unused code', () => {
+  it('do not fail the CI gate when no mount failed', async () => {
+    const { unresolvedPercent } = await import('../src/cli/report');
+    const resolved = Array.from({ length: 5 }, () => ({})) as any;
+    expect(unresolvedPercent({ resolved, flagged: [], unresolved: [], droppedOperations: 6 })).toBe(0);
   });
 });

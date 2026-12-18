@@ -127,7 +127,8 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
       let schema: any = paramObject?.properties[name] ? { ...paramObject.properties[name] } : { type: 'string' };
       const pattern = route.pathParamPatterns?.[name];
       if (pattern && !schema.pattern && (schema.type === 'string' || schema.type === undefined)) {
-        schema = { ...schema, type: 'string', pattern };
+        // Hono matches the whole segment, while a JSON Schema pattern matches anywhere in the value
+        schema = { ...schema, type: 'string', pattern: `^(?:${pattern})$` };
       }
       parameters.push(withDescription({ name, in: 'path', required: true, schema }));
     }
@@ -416,6 +417,9 @@ export function lintDocument(doc: OpenAPIV3.Document): Diagnostic[] {
       const operation = op as OpenAPIV3.OperationObject;
       const where = `${method.toUpperCase()} ${path}`;
       checkSecurity(operation.security, where);
+      if (operation.responses?.['401'] && operation.security === undefined && !doc.security?.length) {
+        diagnostics.push({ level: 'info', message: `${where} can answer 401 but has no security requirement: add @security <scheme>, or @public if it is meant to be open` });
+      }
       const declared = (operation.parameters ?? []).filter((p: any) => p.in === 'path').map((p: any) => p.name);
       for (const name of templated) {
         if (!declared.includes(name)) diagnostics.push({ level: 'warning', message: `${where}: path parameter "${name}" is not declared` });

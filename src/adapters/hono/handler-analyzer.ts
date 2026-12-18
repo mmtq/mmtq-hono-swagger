@@ -79,14 +79,17 @@ export function analyzeHandlers(args: Node[], options: HandlerAnalysisOptions): 
         result.validators.push(validator);
         const hook = validator.hook ? unwrapExpression(validator.hook) : undefined;
         const hookFn = hook && (isFunctionLike(hook) ? hook : resolveFunction(hook));
+        let handled = false;
         if (hookFn) {
           // The hook is `(result, c) => ...`: the context is its second parameter
           const answers = collectResponses(hookFn, options, 1);
-          if (answers.length) {
-            result.responses.push(...answers);
-            result.validationHandled = true;
-          }
+          const thrown = collectThrownErrors(hookFn);
+          result.responses.push(...answers);
+          result.thrown!.push(...thrown);
+          handled = answers.length > 0 || thrown.length > 0;
         }
+        // The generic 400 stays unless every validator on the route answers its failures itself
+        result.validationHandled = (result.validationHandled ?? true) && handled;
       }
       continue;
     }
@@ -316,11 +319,16 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
   for (const member of typed) {
     const statusType = member.getProperty('_status')!.getTypeAtLocation(call);
     let statuses = literalValuesOfType(statusType)?.filter((v): v is number => typeof v === 'number');
-    // A wide status type (`status: ContentfulStatusCode`): use a status literal passed to this call, else the
-    // statuses written in the helper's body, else 200
+    const passed = statusesPassedTo(call);
     if (!statuses?.length || statuses.length > 10) {
-      const literal = call.getArguments().map(a => evaluateStatic(a)).find(v => typeof v === 'number' && v >= 100 && v <= 599);
-      statuses = typeof literal === 'number' ? [literal] : bodyStatuses() ?? [200];
+      // A wide status type (`status: ContentfulStatusCode`): use a status literal passed to this call, else the
+      // statuses written in the helper's body, else 200
+      statuses = passed.length ? [passed[0]] : bodyStatuses() ?? [200];
+    } else if (statuses.length > 1) {
+      // A small union (`status: 400 | 404 | 409`, `SuccessStatusCode`): the helper can send any of them, but this
+      // call passes one
+      const hit = passed.find(p => statuses!.includes(p));
+      if (hit !== undefined) statuses = [hit];
     }
     const format = literalValuesOfType(member.getProperty('_format')!.getTypeAtLocation(call))?.[0];
     const dataType = member.getProperty('_data')?.getTypeAtLocation(call);
@@ -341,6 +349,29 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
         out.push({ statusCode: status, source: 'inferred' });
       }
     }
+  }
+  return out;
+}
+
+/**
+ * Status codes written as literals in a helper call: `fail(c, 'x', 404)` or `ApiResponse(c, { code: 404, message })`
+ * (object properties named status, statusCode or code).
+ */
+function statusesPassedTo(call: CallExpression): number[] {
+  const out: number[] = [];
+  const isStatus = (v: unknown): v is number => typeof v === 'number' && v >= 100 && v <= 599;
+  for (const arg of call.getArguments()) {
+    const node = unwrapExpression(arg);
+    if (Node.isObjectLiteralExpression(node)) {
+      for (const prop of node.getProperties()) {
+        if (!Node.isPropertyAssignment(prop) || !(STATUS_NAMES.has(prop.getName()) || prop.getName() === 'code')) continue;
+        const value = prop.getInitializer() ? evaluateStatic(prop.getInitializer()!) : undefined;
+        if (isStatus(value)) out.push(value);
+      }
+      continue;
+    }
+    const value = evaluateStatic(arg);
+    if (isStatus(value)) out.push(value);
   }
   return out;
 }

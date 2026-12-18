@@ -2,10 +2,13 @@
 
 ## 1.0.0-rc.4
 
+- Response helpers that take the status as an argument or in an options object (`ApiResponse(c, { code: 404, ... })`, `fail(c, msg, 404)`) document the status the call passes, not every status the helper accepts.
+- A path parameter pattern such as `/:id{[0-9]+}` is written anchored (`^(?:[0-9]+)$`), the way Hono matches it.
+- `info` note for a route that answers 401 but has no security requirement (auth checked inside the handler).
 - A `c.status(201)` call before `c.json(...)` in the same block now sets the documented status (it used to be 200).
-- `zValidator` hooks: the responses a hook returns (for example a 422) replace the generic 400.
+- `zValidator` hooks: the responses a hook returns, or the error it throws (for example a 422), replace the generic 400. The 400 stays for validators on the same route that have no hook.
 - Errors thrown in a function that the handler reaches both directly and through a deeper call chain are no longer skipped.
-- When a router is never mounted into the served app, the warning and the summary line now say how many operations are left out, and `validate --ci` counts them in its percentage.
+- When a router is never mounted into the served app, the warning and the summary line now say how many operations are left out, and, when a `.route()` mount could not be resolved, `validate --ci` counts them in its percentage.
 - `apiDocs({ file })` answers 503 with a message pointing at `hono-swagger generate` when the file does not exist yet, instead of a bare 500.
 - `auth-schema` also suggests `npx @better-auth/cli migrate` on any 500, since a custom `onError` can hide better-auth's own message.
 
