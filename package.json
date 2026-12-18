@@ -1,5 +1,5 @@
 {
-  "name": "@mmtq/hono-swagger",
+  "name": "hono-swagger",
   "version": "1.0.0-rc.3",
   "description": "Generate OpenAPI and Swagger UI for Hono at build time, straight from your Zod schemas and routes. No runtime cost, no route rewrites.",
   "repository": {

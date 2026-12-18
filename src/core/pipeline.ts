@@ -216,7 +216,7 @@ export interface GenerateResult extends ScanOutput {
  * Programmatic API: generate the OpenAPI document.
  *
  * @example
- * import { generate } from '@mmtq/hono-swagger';
+ * import { generate } from 'hono-swagger';
  * const { document } = await generate({ write: false });
  */
 export async function generate(options: GenerateOptions = {}): Promise<GenerateResult> {

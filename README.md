@@ -1,8 +1,10 @@
-# @mmtq/hono-swagger
+# hono-swagger
+
+> Unofficial, community project. Not affiliated with or endorsed by Hono.
 
 A zero-runtime-overhead, statically analyzed OpenAPI 3 generator for Hono and Zod.
 
-Stop manually maintaining duplicate OpenAPI metadata! `@mmtq/hono-swagger` is a CLI tool that parses your TypeScript AST at build-time to automatically generate a complete OpenAPI 3.x specification and Swagger UI from your existing Hono routes and Zod schemas.
+Stop manually maintaining duplicate OpenAPI metadata! `hono-swagger` is a CLI tool that parses your TypeScript AST at build-time to automatically generate a complete OpenAPI 3.x specification and Swagger UI from your existing Hono routes and Zod schemas.
 
 ## Features
 
@@ -14,7 +16,7 @@ Stop manually maintaining duplicate OpenAPI metadata! `@mmtq/hono-swagger` is a 
 ## Installation
 
 ```bash
-npm install @mmtq/hono-swagger
+npm install hono-swagger
 ```
 
 *(Works with Hono 4 and 5, and Zod 3 and 4. The `typed()` helper has no dependency on a specific Zod version.)*
@@ -54,13 +56,13 @@ For file-based routing (e.g. HonoX), where nothing imports the route files, set 
 
 Write your Hono routes like normal, using `@hono/zod-validator`.
 
-To strongly type your API responses, wrap your JSON responses in the `typed()` helper from `@mmtq/hono-swagger/helpers`. You can also use standard JSDoc comments to enrich your documentation!
+To strongly type your API responses, wrap your JSON responses in the `typed()` helper from `hono-swagger/helpers`. You can also use standard JSDoc comments to enrich your documentation!
 
 ```typescript
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { zValidator } from '@hono/zod-validator';
-import { typed } from '@mmtq/hono-swagger/helpers';
+import { typed } from 'hono-swagger/helpers';
 
 const app = new Hono();
 
@@ -129,7 +131,7 @@ With nested routers, the closest router with `@tags` wins.
 You can serve the generated docs directly from your Hono application with the included helpers (no extra dependencies):
 
 ```typescript
-import { apiDocs, swaggerUI } from '@mmtq/hono-swagger/helpers';
+import { apiDocs, swaggerUI } from 'hono-swagger/helpers';
 
 // 1. The OpenAPI document (the generator leaves apiDocs() / swaggerUI() routes out of the spec by itself)
 app.get('/docs/openapi.json', apiDocs({ file: './docs/openapi.json' }));
@@ -179,7 +181,7 @@ Now start your Hono app, navigate to `/docs`, and enjoy your fully typed OpenAPI
 Define your security schemes in the config. `securityPresets` covers the common cases:
 
 ```typescript
-import { defineConfig, securityPresets } from '@mmtq/hono-swagger';
+import { defineConfig, securityPresets } from 'hono-swagger';
 
 export default defineConfig({
   info: { title: 'My API', version: '1.0.0' },
@@ -351,14 +353,14 @@ The config file can be `openapi.config.{ts,mts,cts,js,mjs,cjs,json}`. It may als
 ## Programmatic API
 
 ```typescript
-import { generate } from '@mmtq/hono-swagger';
+import { generate } from 'hono-swagger';
 
 const { document, diagnostics } = await generate({ write: false });
 ```
 
 ## CLI Reference
 
-`@mmtq/hono-swagger` comes with several handy CLI commands:
+`hono-swagger` comes with several handy CLI commands:
 
 - **`npx hono-swagger generate [--strict] [--verbose]`**
   Scans your codebase and writes the OpenAPI spec. It lists unresolved routes and warnings. `--strict` exits non-zero on warnings or when unresolved routes exceed `unresolvedThreshold`.

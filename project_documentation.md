@@ -1,6 +1,6 @@
-# `@mmtq/hono-swagger` — Complete Project Documentation
+# `hono-swagger` — Complete Project Documentation
 
-> **Version:** `1.0.0-rc.1` | **Package:** `@mmtq/hono-swagger` | **Target Stack:** Node.js / Hono / Zod / TypeScript
+> **Version:** `1.0.0-rc.1` | **Package:** `hono-swagger` | **Target Stack:** Node.js / Hono / Zod / TypeScript
 
 ---
 
@@ -37,7 +37,7 @@
 
 ## 1. Project Overview & Goals
 
-**`@mmtq/hono-swagger`** is a **build-time, static analysis tool** that automatically generates OpenAPI 3.x specifications from a [Hono](https://hono.dev/) + [Zod](https://zod.dev/) codebase — **with zero runtime overhead**.
+**`hono-swagger`** is a **build-time, static analysis tool** that automatically generates OpenAPI 3.x specifications from a [Hono](https://hono.dev/) + [Zod](https://zod.dev/) codebase — **with zero runtime overhead**.
 
 ### Primary Goals
 
@@ -67,7 +67,7 @@ Most documentation solutions for REST APIs fall into one of two categories:
 
 ### The Solution
 
-`@mmtq/hono-swagger` takes a different approach: **parse the TypeScript AST at build time** to derive the API contract directly from the source code. The developer writes idiomatic Hono code; the tool figures out the rest.
+`hono-swagger` takes a different approach: **parse the TypeScript AST at build time** to derive the API contract directly from the source code. The developer writes idiomatic Hono code; the tool figures out the rest.
 
 ---
 
@@ -511,7 +511,7 @@ This is significantly faster than re-parsing the entire project from scratch on 
 
 **Files:** [`helpers/typed.ts`](file:///d:/hono-swagger/mmtq-hono-swagger/helpers/typed.ts), [`helpers/swagger-ui.ts`](file:///d:/hono-swagger/mmtq-hono-swagger/helpers/swagger-ui.ts)
 
-The helpers are compiled separately (via `tsconfig.helpers.json`) and exported under the `@mmtq/hono-swagger/helpers` subpath export. This ensures they are **zero-weight** in the production bundle — only what the user imports.
+The helpers are compiled separately (via `tsconfig.helpers.json`) and exported under the `hono-swagger/helpers` subpath export. This ensures they are **zero-weight** in the production bundle — only what the user imports.
 
 #### `typed<T>(c, schema, data, status?)`
 
@@ -666,7 +666,7 @@ npx hono-swagger clean              # Delete outputDir
 ### `typed()` Signature
 
 ```typescript
-import { typed } from '@mmtq/hono-swagger/helpers';
+import { typed } from 'hono-swagger/helpers';
 
 typed(c: Context, schema: ZodType, data: z.infer<typeof schema>, status?: number): Response
 ```
@@ -674,7 +674,7 @@ typed(c: Context, schema: ZodType, data: z.infer<typeof schema>, status?: number
 ### `swaggerUI()` Signature
 
 ```typescript
-import { swaggerUI } from '@mmtq/hono-swagger/helpers';
+import { swaggerUI } from 'hono-swagger/helpers';
 
 swaggerUI(options: { url: string }): MiddlewareHandler
 ```

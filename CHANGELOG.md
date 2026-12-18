@@ -2,6 +2,9 @@
 
 ## 1.0.0-rc.3
 
+### Renamed
+- The package is now published as **`hono-swagger`** (was `@mmtq/hono-swagger`). Replace the dependency and the imports: `hono-swagger`, `hono-swagger/helpers`. The CLI command is unchanged.
+
 ### Added
 - **Swagger UI definition selector**: show other OpenAPI documents (for example better-auth's endpoints) in a dropdown next to your own API, without merging them into your spec. Config: `swaggerUi.specs`, `swaggerUi.primaryName`. Runtime: `swaggerUI({ urls })`.
 - `hono-swagger auth-schema <url>` (alias `fetch-schema`): saves better-auth's OpenAPI schema to a local file so builds stay offline.
