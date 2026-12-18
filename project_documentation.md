@@ -761,15 +761,18 @@ The repository contains `mmtq-hono-swagger-1.0.0.tgz` — a local package tarbal
 
 ## 13. Known Limitations & Future Work
 
-| Limitation | Description | Potential Fix |
-|-----------|-------------|---------------|
-| **Dynamic paths** | Routes with runtime-computed paths (e.g., `app.get(buildPath(version), ...)`) cannot be statically resolved | Flag and document with a warning |
-| **Zod coverage** | Not all Zod methods are supported (e.g., `z.discriminatedUnion`, `z.intersection`, `z.record`) | Extend `zod-extractor.ts` |
-| **Cross-package schemas** | Schemas imported from `node_modules` cannot be followed through the symbol resolver | Could integrate `zod-to-json-schema` for runtime schemas as a fallback |
-| **`.optional()` tracking** | The `isZodMethod` check for optional fields is incomplete; optional properties in nested objects may be incorrectly marked as required | Full chain walk to check for `.optional()` anywhere in the chain |
-| **Authentication per-route UI** | The Swagger UI authorize button works, but per-operation security is only picked up from `@security` JSDoc | No immediate workaround needed |
-| **Express/Fastify support** | Only Hono is supported currently | New adapter in `src/adapters/express/` or `src/adapters/fastify/` |
-| **File upload** | Binary file uploads (`multipart/form-data` with binary fields) require `@openapi-override` | Could detect `z.any()` in form validators and special-case them |
+| Limitation | Description |
+|-----------|-------------|
+| **Dynamic paths** | Paths computed at runtime (`app.get(buildPath(v))`) cannot be resolved. They are listed as unresolved by `generate` / `validate`. Constants, `as const` objects, enums and template literals of constants **are** resolved. |
+| **`app.all()`** | Not documented (it matches every method). Use `app.on([...methods], path)` to document it. |
+| **`app.mount()`** | Non-Hono apps cannot be analyzed; reported as unresolved. |
+| **Cross-file middleware ordering** | Middleware registered in a different file than the route is assumed to apply. |
+| **Inline anonymous auth middleware** | Cannot be mapped by name. Use the global `security` + `@public`, or give the middleware a name and map it in `securityMiddleware`. |
+| **Response schemas from `c.json()`** | Inferred from TypeScript types; for named `$ref` components use `typed()`. |
+| **OpenAPI version** | The output is OpenAPI 3.0.3 (`nullable: true`, no `prefixItems`). |
+| **Express/Fastify support** | Only Hono is supported. |
+
+> Note: sections 7–9 describe the original design. The extractor has since been reworked: see `src/core/ast-utils.ts` (symbol resolution and static evaluation), `src/core/security.ts`, `src/core/type-to-schema.ts`, `src/adapters/hono/handler-analyzer.ts` and `src/core/pipeline.ts`. `envelope-matcher.ts` was removed; schema factories are resolved generically by the Zod extractor.
 
 ---
 

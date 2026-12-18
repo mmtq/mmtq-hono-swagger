@@ -1,31 +1,63 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { writeAtomic } from './json-writer';
 
-export function writeSwaggerUi(outputDir: string, specUrl: string = 'openapi.json'): void {
-  const html = `<!DOCTYPE html>
+export interface SwaggerUiPageOptions {
+  title?: string;
+  /** Base URL of swagger-ui-dist */
+  cdn?: string;
+  persistAuthorization?: boolean;
+  withCredentials?: boolean;
+  options?: Record<string, unknown>;
+}
+
+export const DEFAULT_SWAGGER_UI_CDN = 'https://unpkg.com/swagger-ui-dist@5.17.14';
+
+/** Serializes a value for embedding inside a <script> tag. */
+function toScriptJson(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
+}
+
+export function renderSwaggerUiHtml(specUrl: string, options: SwaggerUiPageOptions = {}): string {
+  const cdn = (options.cdn ?? DEFAULT_SWAGGER_UI_CDN).replace(/\/+$/, '');
+  const config = {
+    url: specUrl,
+    dom_id: '#swagger-ui',
+    deepLinking: true,
+    persistAuthorization: options.persistAuthorization ?? false,
+    withCredentials: options.withCredentials ?? false,
+    ...(options.options ?? {})
+  };
+  const title = escapeHtml(options.title ?? 'API Reference');
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="description" content="SwaggerUI" />
-  <title>SwaggerUI</title>
-  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui.css" />
+  <meta name="description" content="${title}" />
+  <title>${title}</title>
+  <link rel="stylesheet" href="${escapeHtml(cdn)}/swagger-ui.css" />
 </head>
 <body>
 <div id="swagger-ui"></div>
-<script src="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui-bundle.js" crossorigin></script>
+<script src="${escapeHtml(cdn)}/swagger-ui-bundle.js" crossorigin></script>
 <script>
-  window.onload = () => {
-    window.ui = SwaggerUIBundle({
-      url: '${specUrl}',
-      dom_id: '#swagger-ui',
-    });
+  window.onload = function () {
+    window.ui = SwaggerUIBundle(${toScriptJson(config)});
   };
 </script>
 </body>
-</html>`;
+</html>
+`;
+}
 
+export function writeSwaggerUi(outputDir: string, specUrl: string = 'openapi.json', options: SwaggerUiPageOptions = {}): string {
   const outputPath = path.join(outputDir, 'index.html');
   fs.mkdirSync(outputDir, { recursive: true });
-  fs.writeFileSync(outputPath, html, 'utf-8');
+  writeAtomic(outputPath, renderSwaggerUiHtml(specUrl, options));
+  return outputPath;
 }

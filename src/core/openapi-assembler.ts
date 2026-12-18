@@ -1,194 +1,408 @@
 import type { OpenAPIV3 } from 'openapi-types';
-import type { IRRoute, IRSchema } from './ir';
+import type { Diagnostic, IRResponse, IRRoute, IRSchema, SecurityRequirement } from './ir';
+import { deepMerge } from './jsdoc-parser';
 
-export function assembleOpenAPI(
-  routes: IRRoute[],
-  config: { info: OpenAPIV3.InfoObject; servers?: OpenAPIV3.ServerObject[]; securitySchemes?: Record<string, any> }
-): OpenAPIV3.Document {
+export interface AssembleConfig {
+  info: OpenAPIV3.InfoObject;
+  servers?: OpenAPIV3.ServerObject[];
+  securitySchemes?: Record<string, any>;
+  /** Document-wide default security (operations inherit it unless they override it). */
+  security?: SecurityRequirement[];
+  tags?: OpenAPIV3.TagObject[];
+  externalDocs?: OpenAPIV3.ExternalDocumentationObject;
+  /** Schema of the 400 response added to validated routes, or false to disable. */
+  validationErrorResponse?: false | Record<string, any>;
+  /** Add a 401 response to operations that require authentication. Default true. */
+  documentUnauthorized?: boolean;
+}
+
+export interface AssembleExtras {
+  /** Named schemas collected by the extractor */
+  components?: Record<string, any>;
+  /** Security schemes synthesized from auto-detected auth middleware */
+  detectedSecuritySchemes?: Record<string, any>;
+}
+
+const HTTP_STATUS_TEXT: Record<string, string> = {
+  '100': 'Continue', '101': 'Switching Protocols',
+  '200': 'OK', '201': 'Created', '202': 'Accepted', '203': 'Non-Authoritative Information', '204': 'No Content',
+  '205': 'Reset Content', '206': 'Partial Content',
+  '301': 'Moved Permanently', '302': 'Found', '303': 'See Other', '304': 'Not Modified', '307': 'Temporary Redirect', '308': 'Permanent Redirect',
+  '400': 'Bad Request', '401': 'Unauthorized', '402': 'Payment Required', '403': 'Forbidden', '404': 'Not Found',
+  '405': 'Method Not Allowed', '406': 'Not Acceptable', '408': 'Request Timeout', '409': 'Conflict', '410': 'Gone',
+  '411': 'Length Required', '412': 'Precondition Failed', '413': 'Payload Too Large', '415': 'Unsupported Media Type',
+  '422': 'Unprocessable Entity', '423': 'Locked', '428': 'Precondition Required', '429': 'Too Many Requests',
+  '500': 'Internal Server Error', '501': 'Not Implemented', '502': 'Bad Gateway', '503': 'Service Unavailable', '504': 'Gateway Timeout',
+  '1XX': 'Informational', '2XX': 'Success', '3XX': 'Redirection', '4XX': 'Client Error', '5XX': 'Server Error', 'DEFAULT': 'Unexpected error'
+};
+
+/** Default error body of @hono/zod-validator: `{ success: false, error: ZodError }` */
+export const DEFAULT_VALIDATION_ERROR_SCHEMA = {
+  type: 'object',
+  properties: {
+    success: { type: 'boolean', enum: [false] },
+    error: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', example: 'ZodError' },
+        issues: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              code: { type: 'string' },
+              message: { type: 'string' },
+              path: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'integer' }] } }
+            }
+          }
+        }
+      }
+    }
+  }
+};
+
+/** Headers that OpenAPI ignores as parameters (they are described by security schemes / content types). */
+const IGNORED_HEADER_PARAMS = new Set(['authorization', 'content-type', 'accept']);
+
+export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extras: AssembleExtras = {}): OpenAPIV3.Document {
   const doc: OpenAPIV3.Document = {
     openapi: '3.0.3',
     info: config.info,
     paths: {},
     components: {
-      schemas: {}
+      schemas: { ...(extras.components ?? {}) }
     }
   };
 
-  if (config.servers && config.servers.length > 0) {
-    doc.servers = config.servers;
-  }
+  if (config.servers && config.servers.length > 0) doc.servers = config.servers;
+  if (config.externalDocs) doc.externalDocs = config.externalDocs;
 
-  if (config.securitySchemes) {
-    doc.components = doc.components || {};
-    doc.components.securitySchemes = config.securitySchemes as any;
-  }
+  const securitySchemes = { ...(extras.detectedSecuritySchemes ?? {}), ...(config.securitySchemes ?? {}) };
+  if (Object.keys(securitySchemes).length) doc.components!.securitySchemes = securitySchemes;
+  if (config.security && config.security.length) doc.security = config.security;
+
+  const operationIds = new Set<string>();
+  const usedTags = new Set<string>();
 
   for (const route of routes) {
-    const pathItem = doc.paths[route.path] || {};
     const method = route.method.toLowerCase() as OpenAPIV3.HttpMethods;
+    const pathItem: OpenAPIV3.PathItemObject = doc.paths[route.path] || {};
+    if (pathItem[method]) continue; // first registration wins (same as Hono)
 
-    const operation: OpenAPIV3.OperationObject = {
-      responses: {}
-    };
+    const operation: OpenAPIV3.OperationObject = { responses: {} };
 
-    if (route.operationId) operation.operationId = route.operationId;
+    operation.operationId = uniqueOperationId(route.operationId ?? generateOperationId(method, route.path), operationIds);
     if (route.summary) operation.summary = route.summary;
     if (route.description) operation.description = route.description;
-    if (route.tags) operation.tags = route.tags;
-    if (route.security) operation.security = route.security;
+    if (route.tags && route.tags.length) {
+      operation.tags = route.tags;
+      route.tags.forEach(t => usedTags.add(t));
+    }
     if (route.deprecated) operation.deprecated = true;
+    if (route.security !== undefined) operation.security = route.security;
 
-    // Parameters
+    // ---------- Parameters ----------
     const parameters: OpenAPIV3.ParameterObject[] = [];
-
-    if (route.pathParams.length > 0) {
-      for (const param of route.pathParams) {
-        parameters.push({
-          name: param,
-          in: 'path',
-          required: true,
-          schema: { type: 'string' }
-        });
+    const paramObject = route.paramSchema ? flattenObject(resolveSchema(route.paramSchema, doc), doc) : undefined;
+    for (const name of route.pathParams) {
+      let schema: any = paramObject?.properties[name] ? { ...paramObject.properties[name] } : { type: 'string' };
+      const pattern = route.pathParamPatterns?.[name];
+      if (pattern && !schema.pattern && (schema.type === 'string' || schema.type === undefined)) {
+        schema = { ...schema, type: 'string', pattern };
       }
+      parameters.push(withDescription({ name, in: 'path', required: true, schema }));
     }
 
-    const appendParameters = (irSchema: IRSchema, inLocation: 'query' | 'header') => {
-      const schema = resolveSchema(irSchema, doc) as any;
-      let actualSchema = schema;
-      if (schema.$ref) {
-         const name = schema.$ref.split('/').pop()!;
-         actualSchema = doc.components!.schemas![name];
-      }
-      if (actualSchema && typeof actualSchema === 'object' && actualSchema.properties) {
-        for (const [name, propSchema] of Object.entries(actualSchema.properties as any)) {
-          parameters.push({
-            name,
-            in: inLocation,
-            schema: propSchema as any,
-            required: actualSchema.required?.includes(name) || false
-          });
-        }
+    const appendParameters = (irSchema: IRSchema | undefined, location: 'query' | 'header' | 'cookie') => {
+      if (!irSchema) return;
+      const obj = flattenObject(resolveSchema(irSchema, doc), doc);
+      if (!obj) return;
+      for (const [name, propSchema] of Object.entries(obj.properties)) {
+        if (location === 'header' && IGNORED_HEADER_PARAMS.has(name.toLowerCase())) continue;
+        const param: OpenAPIV3.ParameterObject = {
+          name,
+          in: location,
+          required: obj.required.includes(name),
+          schema: propSchema as any
+        };
+        parameters.push(withDescription(param));
       }
     };
+    appendParameters(route.querySchema, 'query');
+    appendParameters(route.headerSchema, 'header');
+    appendParameters(route.cookieSchema, 'cookie');
+    if (parameters.length > 0) operation.parameters = parameters;
 
-    if (route.querySchema) {
-      appendParameters(route.querySchema, 'query');
-    }
-
-    if (route.headerSchema) {
-      appendParameters(route.headerSchema, 'header');
-    }
-
-    if (parameters.length > 0) {
-      operation.parameters = parameters;
-    }
-
-    // Request Body
+    // ---------- Request body ----------
     if (route.requestBody) {
-      const contentType = route.requestBodyType === 'form' ? 'multipart/form-data' : 'application/json';
-      operation.requestBody = {
-        content: {
-          [contentType]: {
-            schema: resolveSchema(route.requestBody, doc) as any
-          }
-        },
-        required: true
-      };
-    }
-
-    // Responses
-    for (const response of route.responses) {
-      const statusStr = String(response.statusCode);
-      const resObj: OpenAPIV3.ResponseObject = {
-        description: response.description || 'Response'
-      };
-
-      if (response.schema) {
-        resObj.content = {
-          'application/json': {
-            schema: resolveSchema(response.schema, doc) as any
-          }
-        };
+      const schema = resolveSchema(route.requestBody, doc);
+      const content: Record<string, OpenAPIV3.MediaTypeObject> = {};
+      if (route.requestBodyType === 'form') {
+        content['multipart/form-data'] = { schema };
+        if (!containsBinary(schema, doc)) content['application/x-www-form-urlencoded'] = { schema };
+      } else {
+        content['application/json'] = { schema };
       }
-
-      operation.responses[statusStr] = resObj;
+      operation.requestBody = { required: true, content };
     }
 
-    // Ensure at least one response
+    // ---------- Responses ----------
+    for (const [status, response] of Object.entries(buildResponses(route.responses, doc))) {
+      operation.responses[status] = response;
+    }
     if (Object.keys(operation.responses).length === 0) {
       operation.responses['200'] = { description: 'OK' };
     }
 
-    // Auto-document 400 Bad Request for validation errors
-    if (route.requestBody || route.querySchema || route.headerSchema) {
-       if (!operation.responses['400']) {
-          operation.responses['400'] = {
-             description: 'Bad Request (Validation Error)',
-             content: {
-                'application/json': {
-                   schema: {
-                      type: 'object',
-                      properties: {
-                         success: { type: 'boolean', enum: [false] },
-                         error: {
-                            type: 'object',
-                            properties: {
-                               issues: {
-                                  type: 'array',
-                                  items: {
-                                     type: 'object',
-                                     properties: {
-                                        code: { type: 'string' },
-                                        message: { type: 'string' },
-                                        path: { type: 'array', items: { type: 'string' } }
-                                     }
-                                  }
-                               },
-                               name: { type: 'string', enum: ['ZodError'] }
-                            }
-                         }
-                      }
-                   }
-                }
-             }
-          };
-       }
+    const validated = route.requestBody || route.querySchema || route.headerSchema || route.paramSchema || route.cookieSchema;
+    if (validated && config.validationErrorResponse !== false && !operation.responses['400']) {
+      operation.responses['400'] = {
+        description: 'Bad Request (validation error)',
+        content: { 'application/json': { schema: (config.validationErrorResponse ?? DEFAULT_VALIDATION_ERROR_SCHEMA) as any } }
+      };
     }
 
-    if (route.openapiOverride) {
-      Object.assign(operation, route.openapiOverride);
+    const effectiveSecurity = operation.security ?? doc.security;
+    const requiresAuth = !!effectiveSecurity && effectiveSecurity.length > 0 && effectiveSecurity.every(r => Object.keys(r).length > 0);
+    if (requiresAuth && config.documentUnauthorized !== false && !operation.responses['401']) {
+      operation.responses['401'] = { description: 'Unauthorized' };
     }
 
-    pathItem[method] = operation;
+    let finalOperation = operation;
+    if (route.openapiOverride) finalOperation = deepMerge(operation, route.openapiOverride);
+
+    pathItem[method] = finalOperation;
     doc.paths[route.path] = pathItem;
   }
 
-  return doc;
+  if (config.tags && config.tags.length) {
+    const declared = new Set(config.tags.map(t => t.name));
+    doc.tags = [...config.tags, ...[...usedTags].filter(t => !declared.has(t)).sort().map(name => ({ name }))];
+  }
+
+  dedupeComponents(doc);
+  // Deep copy: removes `undefined` values and shared object references (which YAML would emit as anchors)
+  return JSON.parse(JSON.stringify(doc));
 }
 
-function resolveSchema(irSchema: IRSchema, doc: OpenAPIV3.Document): OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject {
-  if (irSchema.isAnonymous || !irSchema.name) {
-    return irSchema.jsonSchema as OpenAPIV3.SchemaObject;
+// ---------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------
+
+const SOURCE_PRIORITY: Record<string, number> = { typed: 3, jsdoc: 2, inferred: 1 };
+
+function buildResponses(responses: IRResponse[], doc: OpenAPIV3.Document): Record<string, OpenAPIV3.ResponseObject> {
+  const byStatus = new Map<string, IRResponse[]>();
+  for (const r of responses) {
+    const status = String(r.statusCode).toUpperCase() === 'DEFAULT' ? 'default' : String(r.statusCode).toUpperCase();
+    if (!byStatus.has(status)) byStatus.set(status, []);
+    byStatus.get(status)!.push(r);
   }
 
-  const baseName = irSchema.name;
+  const out: Record<string, OpenAPIV3.ResponseObject> = {};
+  for (const [status, entries] of byStatus) {
+    const withSchema = entries.filter(e => e.schema);
+    const best = Math.max(0, ...withSchema.map(e => SOURCE_PRIORITY[e.source ?? 'typed'] ?? 3));
+    const chosen = withSchema.filter(e => (SOURCE_PRIORITY[e.source ?? 'typed'] ?? 3) === best);
+
+    const description =
+      entries.find(e => e.source === 'jsdoc' && e.description)?.description ??
+      entries.find(e => e.description && e.description !== 'Successful response')?.description ??
+      HTTP_STATUS_TEXT[status.toUpperCase()] ??
+      'Response';
+
+    const response: OpenAPIV3.ResponseObject = { description };
+    if (chosen.length) {
+      const byType = new Map<string, any[]>();
+      for (const e of chosen) {
+        const type = e.contentType ?? 'application/json';
+        if (!byType.has(type)) byType.set(type, []);
+        const schema = resolveSchema(e.schema!, doc);
+        const list = byType.get(type)!;
+        if (!list.some(s => JSON.stringify(s) === JSON.stringify(schema))) list.push(schema);
+      }
+      response.content = {};
+      for (const [type, schemas] of byType) {
+        response.content[type] = { schema: schemas.length === 1 ? schemas[0] : { anyOf: schemas } };
+      }
+    }
+    out[status] = response;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Schemas
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns the schema to embed for an IR schema. Extractor output is already final (inline or `$ref`);
+ * IR built by hand with `isAnonymous: false` + `name` is registered as a component (legacy behaviour).
+ */
+function resolveSchema(irSchema: IRSchema, doc: OpenAPIV3.Document): any {
+  const schema = irSchema.jsonSchema ?? {};
+  if (irSchema.isAnonymous || !irSchema.name || schema.$ref) return schema;
+
+  const schemas = doc.components!.schemas!;
+  const baseName = irSchema.name.replace(/[^A-Za-z0-9._-]/g, '_');
   let finalName = baseName;
   let counter = 2;
-  
-  while (doc.components!.schemas![finalName]) {
-     const existingSchema = doc.components!.schemas![finalName];
-     if (JSON.stringify(existingSchema) === JSON.stringify(irSchema.jsonSchema)) {
-        break; // Identical schemas can share the same reference
-     }
-     finalName = `${baseName}_${counter}`;
-     counter++;
+  while (schemas[finalName] && JSON.stringify(schemas[finalName]) !== JSON.stringify(schema)) {
+    finalName = `${baseName}_${counter++}`;
   }
+  if (!schemas[finalName]) schemas[finalName] = schema;
+  return { $ref: `#/components/schemas/${finalName}` };
+}
 
-  if (!doc.components!.schemas![finalName]) {
-    doc.components!.schemas![finalName] = irSchema.jsonSchema as OpenAPIV3.SchemaObject;
+function deref(schema: any, doc: OpenAPIV3.Document, depth = 0): any {
+  if (depth > 20 || !schema || typeof schema !== 'object') return schema;
+  if (typeof schema.$ref === 'string') {
+    const name = schema.$ref.replace('#/components/schemas/', '');
+    const target = (doc.components?.schemas as any)?.[name];
+    return target ? deref(target, doc, depth + 1) : schema;
   }
+  return schema;
+}
 
-  return {
-    $ref: `#/components/schemas/${finalName}`
+/** Flattens an object schema ($ref / allOf aware) into properties + required, for query/header/path parameters. */
+function flattenObject(schema: any, doc: OpenAPIV3.Document, depth = 0): { properties: Record<string, any>; required: string[] } | undefined {
+  if (depth > 10) return undefined;
+  const resolved = deref(schema, doc);
+  if (!resolved || typeof resolved !== 'object') return undefined;
+  const properties: Record<string, any> = {};
+  const required: string[] = [];
+  if (resolved.properties) {
+    Object.assign(properties, resolved.properties);
+    required.push(...(resolved.required ?? []));
+  }
+  for (const key of ['allOf', 'anyOf', 'oneOf'] as const) {
+    if (!Array.isArray(resolved[key])) continue;
+    for (const part of resolved[key]) {
+      const flat = flattenObject(part, doc, depth + 1);
+      if (!flat) continue;
+      Object.assign(properties, flat.properties);
+      if (key === 'allOf') required.push(...flat.required);
+    }
+  }
+  if (!Object.keys(properties).length && !resolved.properties) return undefined;
+  return { properties, required: [...new Set(required)] };
+}
+
+function containsBinary(schema: any, doc: OpenAPIV3.Document, depth = 0): boolean {
+  if (depth > 10 || !schema || typeof schema !== 'object') return false;
+  const resolved = deref(schema, doc);
+  if (resolved.format === 'binary') return true;
+  return Object.values(resolved).some(v => (typeof v === 'object' ? containsBinary(v, doc, depth + 1) : false));
+}
+
+function withDescription(param: OpenAPIV3.ParameterObject): OpenAPIV3.ParameterObject {
+  const schema = param.schema as any;
+  if (schema && typeof schema.description === 'string' && !param.description) param.description = schema.description;
+  if (schema && schema.deprecated === true) param.deprecated = true;
+  return param;
+}
+
+/** Merges components that differ only by an auto-added `_N` suffix but are structurally identical. */
+function dedupeComponents(doc: OpenAPIV3.Document): void {
+  const schemas = doc.components?.schemas as Record<string, any> | undefined;
+  if (!schemas) return;
+  const renames = new Map<string, string>();
+  for (const name of Object.keys(schemas)) {
+    const match = name.match(/^(.*)_(\d+)$/);
+    if (!match) continue;
+    const base = match[1];
+    if (schemas[base] && JSON.stringify(schemas[base]) === JSON.stringify(schemas[name])) renames.set(name, base);
+  }
+  if (!renames.size) return;
+  for (const name of renames.keys()) delete schemas[name];
+  const rewrite = (value: any): any => {
+    if (Array.isArray(value)) return value.forEach(rewrite);
+    if (!value || typeof value !== 'object') return;
+    if (typeof value.$ref === 'string') {
+      const name = value.$ref.replace('#/components/schemas/', '');
+      const target = renames.get(name);
+      if (target) value.$ref = `#/components/schemas/${target}`;
+    }
+    Object.values(value).forEach(rewrite);
   };
+  rewrite(doc.paths);
+  rewrite(doc.components);
+}
+
+// ---------------------------------------------------------------------------
+// Operation IDs
+// ---------------------------------------------------------------------------
+
+export function generateOperationId(method: string, path: string): string {
+  const parts = path.split('/').filter(Boolean).map(segment => {
+    const param = segment.match(/^\{(.+)\}$/);
+    if (param) return `By${pascal(param[1])}`;
+    if (segment === '*') return 'Wildcard';
+    return pascal(segment);
+  });
+  return `${method.toLowerCase()}${parts.join('') || 'Root'}`;
+}
+
+function pascal(text: string): string {
+  return text
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map(w => w[0].toUpperCase() + w.slice(1))
+    .join('');
+}
+
+function uniqueOperationId(id: string, used: Set<string>): string {
+  let candidate = id;
+  let counter = 2;
+  while (used.has(candidate)) candidate = `${id}_${counter++}`;
+  used.add(candidate);
+  return candidate;
+}
+
+// ---------------------------------------------------------------------------
+// Lint
+// ---------------------------------------------------------------------------
+
+/** Sanity checks on the assembled document (things that make Swagger UI or client generators misbehave). */
+export function lintDocument(doc: OpenAPIV3.Document): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const schemes = doc.components?.securitySchemes ?? {};
+  const checkSecurity = (security: SecurityRequirement[] | undefined, where: string) => {
+    for (const requirement of security ?? []) {
+      for (const name of Object.keys(requirement)) {
+        if (!(name in schemes)) {
+          diagnostics.push({ level: 'warning', message: `${where} uses security scheme "${name}" which is not defined in securitySchemes` });
+        }
+      }
+    }
+  };
+  checkSecurity(doc.security, 'The document');
+
+  const schemaNames = new Set(Object.keys(doc.components?.schemas ?? {}));
+  const checkRefs = (value: any, where: string) => {
+    if (Array.isArray(value)) return value.forEach(v => checkRefs(v, where));
+    if (!value || typeof value !== 'object') return;
+    if (typeof value.$ref === 'string' && value.$ref.startsWith('#/components/schemas/')) {
+      const name = value.$ref.slice('#/components/schemas/'.length);
+      if (!schemaNames.has(name)) diagnostics.push({ level: 'warning', message: `${where} references missing schema "${name}"` });
+    }
+    Object.values(value).forEach(v => checkRefs(v, where));
+  };
+
+  for (const [path, item] of Object.entries(doc.paths)) {
+    const templated = [...path.matchAll(/\{([^}]+)\}/g)].map(m => m[1]);
+    for (const [method, op] of Object.entries(item ?? {})) {
+      if (!op || typeof op !== 'object' || !('responses' in op)) continue;
+      const operation = op as OpenAPIV3.OperationObject;
+      const where = `${method.toUpperCase()} ${path}`;
+      checkSecurity(operation.security, where);
+      const declared = (operation.parameters ?? []).filter((p: any) => p.in === 'path').map((p: any) => p.name);
+      for (const name of templated) {
+        if (!declared.includes(name)) diagnostics.push({ level: 'warning', message: `${where}: path parameter "${name}" is not declared` });
+      }
+      checkRefs(operation, where);
+    }
+  }
+  checkRefs(doc.components?.schemas, 'components.schemas');
+  return diagnostics;
 }

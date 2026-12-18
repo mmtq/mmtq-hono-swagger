@@ -1,8 +1,24 @@
-import { Node, CallExpression, Project, TypeChecker, SyntaxKind, SourceFile } from 'ts-morph';
-import type { IRRoute, ValidationResult, FlaggedRoute, UnresolvedRoute } from '../../core/ir';
-import { extractValidator } from './validator-extractor';
-import { extractTypedResponse } from './typed-extractor';
-import { extractJSDocHints } from '../../core/jsdoc-parser';
+import * as path from 'path';
+import { Node, ts } from 'ts-morph';
+import type { CallExpression, Project, SourceFile } from 'ts-morph';
+import type { Diagnostic, IRResponse, IRRoute, SecurityRequirement, ValidationResult } from '../../core/ir';
+import { extractJSDocHints, extractRouterHints } from '../../core/jsdoc-parser';
+import type { JSDocHints } from '../../core/jsdoc-parser';
+import { SchemaRegistry, extractZodSchemaWithMeta } from '../../core/zod-extractor';
+import { SecurityResolver } from '../../core/security';
+import type { SecurityMapping } from '../../core/security';
+import { analyzeHandlers, collectErrorHandlerResponses } from './handler-analyzer';
+import type { HandlerAnalysis, HandlerAnalysisOptions, ThrownError, ErrorHandlerResponse } from './handler-analyzer';
+import {
+  unwrapExpression,
+  resolveDeclaration,
+  evaluateStatic,
+  evaluateStaticString,
+  nodeKey,
+  describeLocation
+} from '../../core/ast-utils';
+import { expandLoops, bindValue, asString } from './loop-bindings';
+import type { BoundValue, LoopEnv } from './loop-bindings';
 
 export interface Mount {
   prefix: string;
@@ -10,280 +26,812 @@ export interface Mount {
   mountedAppId: string;
 }
 
+export interface ExtractOptions {
+  /** Files to scan. Defaults to every source file of the project. */
+  files?: SourceFile[];
+  /** Middleware name -> security mapping, e.g. `{ requireAuth: 'BearerAuth' }` */
+  securityMiddleware?: Record<string, SecurityMapping>;
+  /** Detect hono/bearer-auth, hono/jwt, hono/jwk and hono/basic-auth. Default true. */
+  autoDetectAuth?: boolean;
+  /** Security schemes from the config (to reuse names for auto-detected middleware). */
+  securitySchemes?: Record<string, any>;
+  /** Extra function names that behave like `zValidator(target, schema)`. */
+  validators?: string[];
+  /** Infer response schemas from plain `c.json()` calls. Default true. */
+  inferResponses?: boolean;
+  /**
+   * Entry files of the app. When given, only apps served from these files (and what they mount) are
+   * documented; routers that are never mounted are reported instead of being documented at the root.
+   */
+  entryFiles?: SourceFile[];
+}
+
 const HTTP_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head'];
+const OPENAPI_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace']);
+/** Methods of a Hono instance that return the same instance (so chains keep the app identity). */
+const CHAIN_METHODS = new Set([...HTTP_METHODS, 'all', 'on', 'use', 'route', 'basePath', 'notFound', 'onError', 'mount', 'doc', 'doc31', 'openapi']);
+/** `app.fetch`, `app.fire()`, `app.request` – handing these to a server means the app is served. */
+const SERVE_MEMBERS = new Set(['fetch', 'fire']);
+const REGISTRATION_METHODS = new Set([...HTTP_METHODS, 'all', 'on', 'use', 'route', 'mount', 'onError']);
 
-export function extractRoutes(project: Project): ValidationResult {
-  const result: ValidationResult = {
-    resolved: [],
-    flagged: [],
-    unresolved: []
-  };
+interface AppRef {
+  appId: string;
+  prefix: string;
+}
 
-  const mounts: Mount[] = [];
-  const typeChecker = project.getTypeChecker();
+interface Order {
+  file: string;
+  pos: number;
+}
 
-  for (const sourceFile of project.getSourceFiles()) {
-    sourceFile.forEachDescendant(node => {
-      if (Node.isCallExpression(node)) {
-        processCallExpression(node, sourceFile, typeChecker, result, mounts);
-      }
+interface RawRoute {
+  appId: string;
+  methods: string[];
+  paths: string[];
+  call: CallExpression;
+  handlers: Node[];
+  order: Order;
+}
+
+interface MountRecord {
+  parent: string;
+  prefix: string;
+  child: string;
+  order: Order;
+  call: CallExpression;
+}
+
+interface MiddlewareRecord {
+  appId: string;
+  pattern: string;
+  handlers: Node[];
+  order: Order;
+}
+
+interface ExpandedRoute {
+  raw: RawRoute;
+  method: string;
+  path: string;
+  order: Order;
+  middlewareSecurity?: SecurityRequirement[];
+  /** Tags inherited from the closest router with a `@tags` JSDoc */
+  routerTags?: string[];
+  /** App whose `onError` handles this route's errors (a router's own handler, else the closest parent's) */
+  errorHandlerApp?: string;
+}
+
+export function extractRoutes(project: Project, options: ExtractOptions = {}): ValidationResult {
+  const extractor = new HonoRouteExtractor(project, options);
+  return extractor.run();
+}
+
+class HonoRouteExtractor {
+  private readonly diagnostics: Diagnostic[] = [];
+  private readonly registry = new SchemaRegistry();
+  private readonly security: SecurityResolver;
+  private readonly appCache = new Map<Node, AppRef | null>();
+  /** appId -> node that creates the app (used to read router-level JSDoc) */
+  private readonly appOrigins = new Map<string, Node>();
+  private readonly routerTagCache = new Map<string, string[] | undefined>();
+  private readonly routes: RawRoute[] = [];
+  private readonly mounts: MountRecord[] = [];
+  private readonly middlewares: MiddlewareRecord[] = [];
+  /** appId -> handler passed to `app.onError()` (the last registration wins, as in Hono) */
+  private readonly errorHandlers = new Map<string, Node>();
+  private readonly errorHandlerCache = new Map<string, ErrorHandlerResponse[]>();
+  private readonly result: ValidationResult = { resolved: [], flagged: [], unresolved: [] };
+
+  constructor(private readonly project: Project, private readonly options: ExtractOptions) {
+    this.security = new SecurityResolver({
+      middleware: options.securityMiddleware,
+      autoDetect: options.autoDetectAuth,
+      schemes: options.securitySchemes
     });
   }
 
-  // Resolve mounts
-  const routeMap = new Map<string, IRRoute[]>();
-  for (const r of result.resolved) {
-     if (r.appId) {
-       if (!routeMap.has(r.appId)) routeMap.set(r.appId, []);
-       routeMap.get(r.appId)!.push(r);
-     }
+  run(): ValidationResult {
+    const files = (this.options.files ?? this.project.getSourceFiles()).filter(f => !f.isDeclarationFile());
+    for (const sourceFile of files) {
+      sourceFile.forEachDescendant(node => {
+        if (Node.isCallExpression(node)) this.visitCall(node);
+      });
+    }
+
+    const expanded = this.expandRoots();
+    this.result.resolved = this.buildRoutes(expanded);
+    this.result.components = this.registry.components;
+    this.result.detectedSecuritySchemes = this.security.detectedSchemes;
+    this.result.diagnostics = this.diagnostics;
+    return this.result;
   }
 
-  let changed = true;
-  let iterations = 0;
-  while (changed && iterations < 10) {
-    changed = false;
-    iterations++;
-    for (const mount of mounts) {
-      const sourceRoutes = routeMap.get(mount.mountedAppId) || [];
-      const targetRoutes = routeMap.get(mount.appId) || [];
-      
-      for (const sr of sourceRoutes) {
-         let newPath = (mount.prefix + sr.path).replace(/\/+/g, '/');
-         if (newPath.endsWith('/') && newPath.length > 1) {
-            newPath = newPath.slice(0, -1);
-         }
-         const exists = targetRoutes.some(tr => tr.path === newPath && tr.method === sr.method && tr.sourceFile === sr.sourceFile && tr.sourceLine === sr.sourceLine);
-         if (!exists) {
-            const newRoute: IRRoute = {
-               ...sr,
-               path: normalizePath(newPath),
-               pathParams: extractPathParams(newPath),
-               appId: mount.appId
-            };
-            targetRoutes.push(newRoute);
-            changed = true;
-         }
+  // -------------------------------------------------------------------------
+  // Collection
+  // -------------------------------------------------------------------------
+
+  private visitCall(call: CallExpression): void {
+    const callee = unwrapExpression(call.getExpression());
+    if (!Node.isPropertyAccessExpression(callee)) return;
+    const method = callee.getName();
+    if (!REGISTRATION_METHODS.has(method)) return;
+
+    const receiver = callee.getExpression();
+    const rawArgs = call.getArguments();
+    const loc = describeLocation(call);
+
+    // Routes registered in loops (`for (const m of modules) app.route(m.path, m.router)`) are expanded per element
+    const expansion = expandLoops(call, [receiver, ...rawArgs]);
+    if (expansion.kind === 'unresolvable') {
+      if (this.resolveApp(receiver) || this.isLoopApp(receiver)) {
+        this.result.unresolved.push({ method, path: rawArgs[0]?.getText() ?? '', ...loc, reason: expansion.reason });
       }
-      // Target routes are modified in place, so re-setting isn't strictly necessary, but we'll do it cleanly.
-      routeMap.set(mount.appId, targetRoutes);
+      return;
+    }
+    const envs = expansion.kind === 'expanded' ? expansion.envs : [new Map() as LoopEnv];
+    for (const env of envs) {
+      const boundReceiver = bindValue(receiver, env);
+      const app = boundReceiver instanceof Node ? this.resolveApp(boundReceiver) : undefined;
+      if (!app) continue;
+      this.register(call, callee, method, app, rawArgs.map(a => bindValue(a, env)), loc);
     }
   }
 
-  const mountedAppIds = new Set(mounts.map(m => m.mountedAppId));
-  const finalRoutes: IRRoute[] = [];
-  
-  for (const [appId, routes] of routeMap.entries()) {
-     if (!mountedAppIds.has(appId)) {
-        finalRoutes.push(...routes);
-     }
-  }
-  
-  for (const r of result.resolved) {
-     if (!r.appId) finalRoutes.push(r);
-  }
-
-  result.resolved = finalRoutes;
-  return result;
-}
-
-function processCallExpression(
-  callExpr: CallExpression,
-  sourceFile: SourceFile,
-  typeChecker: TypeChecker,
-  result: ValidationResult,
-  mounts: Mount[]
-) {
-  const expr = callExpr.getExpression();
-  if (!Node.isPropertyAccessExpression(expr)) return;
-
-  const appNode = expr.getExpression();
-  let appId = '';
-  if (Node.isIdentifier(appNode)) {
-    const sym = appNode.getSymbol() || typeChecker.getSymbolAtLocation(appNode);
-    if (sym) {
-       const actualSym = sym.getAliasedSymbol() || sym;
-       const decl = actualSym.getDeclarations()[0];
-       if (decl) {
-          appId = decl.getSourceFile().getFilePath() + '#' + decl.getStart();
-       }
+  /** `for (const r of routers) r.get(...)` with an unresolvable source: still worth reporting. */
+  private isLoopApp(receiver: Node): boolean {
+    try {
+      return isHonoType(receiver) === true;
+    } catch {
+      return false;
     }
   }
 
-  const methodName = expr.getName();
-  if (!HTTP_METHODS.includes(methodName)) {
-    // Check if it's app.route()
-    if (methodName === 'route') {
-      const args = callExpr.getArguments();
-      if (args.length >= 2) {
-         const prefixNode = args[0];
-         let prefix = '';
-         if (Node.isStringLiteral(prefixNode) || Node.isNoSubstitutionTemplateLiteral(prefixNode)) {
-           prefix = prefixNode.getLiteralText();
-         }
-         const subRouterNode = args[1];
-         let mountedAppId = '';
-         if (Node.isIdentifier(subRouterNode)) {
-            const sym = subRouterNode.getSymbol() || typeChecker.getSymbolAtLocation(subRouterNode);
-            if (sym) {
-               const actualSym = sym.getAliasedSymbol() || sym;
-               const decl = actualSym.getDeclarations()[0];
-               if (decl) {
-                  mountedAppId = decl.getSourceFile().getFilePath() + '#' + decl.getStart();
-               }
-            }
-         }
-         
-         if (prefix && appId && mountedAppId) {
-            mounts.push({ prefix, appId, mountedAppId });
-         } else if (prefix && appId && !mountedAppId) {
-            result.unresolved.push({
-              method: 'route',
-              path: prefix,
-              sourceFile: sourceFile.getFilePath(),
-              sourceLine: callExpr.getStartLineNumber(),
-              reason: 'Dynamic sub-router mounting is not statically traceable'
-            });
-         }
-      }
-    }
-    return;
-  }
+  private register(
+    call: CallExpression,
+    callee: Node & { getNameNode(): Node; getExpression(): Node },
+    method: string,
+    app: AppRef,
+    args: (BoundValue | undefined)[],
+    loc: { sourceFile: string; sourceLine: number }
+  ): void {
+    const order: Order = { file: call.getSourceFile().getFilePath(), pos: callee.getNameNode().getStart() };
+    const text = (v: BoundValue | undefined) => (v instanceof Node ? v.getText() : typeof v === 'string' ? v : '<dynamic>');
+    const nodes = (vs: (BoundValue | undefined)[]) => vs.filter((v): v is Node => v instanceof Node);
 
-  const args = callExpr.getArguments();
-  if (args.length === 0) return;
-
-  const pathNode = args[0];
-  let path = '';
-
-  if (Node.isStringLiteral(pathNode) || Node.isNoSubstitutionTemplateLiteral(pathNode)) {
-    path = pathNode.getLiteralText();
-  } else if (Node.isIdentifier(pathNode)) {
-    const symbol = pathNode.getSymbol() || typeChecker.getSymbolAtLocation(pathNode);
-    if (symbol) {
-      const decl = symbol.getDeclarations()[0];
-      if (decl && Node.isVariableDeclaration(decl)) {
-        const init = decl.getInitializer();
-        if (init && (Node.isStringLiteral(init) || Node.isNoSubstitutionTemplateLiteral(init))) {
-          path = init.getLiteralText();
+    if (HTTP_METHODS.includes(method)) {
+      if (args.length === 0) return;
+      let paths = this.staticPathsOf(args[0]);
+      let handlers = nodes(args.slice(1));
+      if (!paths) {
+        // `app.get('/a', h).post(h2)` – Hono reuses the previous path when the path is omitted
+        const first = args[0] instanceof Node ? unwrapExpression(args[0]) : undefined;
+        if (first && (Node.isArrowFunction(first) || Node.isFunctionExpression(first))) {
+          paths = this.previousChainPath(callee.getExpression());
+          handlers = nodes(args);
         }
       }
+      if (!paths) {
+        this.result.unresolved.push({ method, path: text(args[0]), ...loc, reason: 'Dynamic route path (not statically resolvable)' });
+        return;
+      }
+      this.routes.push({ appId: app.appId, methods: [method], paths: paths.map(p => mergePath(app.prefix, p)), call, handlers, order });
+      return;
     }
-  } else if (Node.isTemplateExpression(pathNode)) {
-     const head = pathNode.getHead().getLiteralText();
-     let resolvedPath = head;
-     let canResolve = true;
-     for (const span of pathNode.getTemplateSpans()) {
-       const spanExpr = span.getExpression();
-       let spanVal = '';
-       if (Node.isIdentifier(spanExpr)) {
-          const symbol = spanExpr.getSymbol() || typeChecker.getSymbolAtLocation(spanExpr);
-          if (symbol) {
-            const decl = symbol.getDeclarations()[0];
-            if (decl && Node.isVariableDeclaration(decl)) {
-               const init = decl.getInitializer();
-               if (init && (Node.isStringLiteral(init) || Node.isNoSubstitutionTemplateLiteral(init))) {
-                  spanVal = init.getLiteralText();
-               } else {
-                  canResolve = false; break;
-               }
-            } else {
-               canResolve = false; break;
-            }
-          } else {
-             canResolve = false; break;
+
+    if (method === 'on') {
+      if (args.length < 2) return;
+      const methodsValue = args[0] instanceof Node ? evaluateStatic(args[0]) : args[0];
+      const methods = (Array.isArray(methodsValue) ? methodsValue : [methodsValue])
+        .filter((m): m is string => typeof m === 'string')
+        .map(m => m.toLowerCase());
+      const paths = this.staticPathsOf(args[1]);
+      if (!methods.length || !paths) {
+        this.result.unresolved.push({ method: 'on', path: text(args[1]), ...loc, reason: 'Dynamic method or path in app.on()' });
+        return;
+      }
+      const supported = methods.filter(m => OPENAPI_METHODS.has(m));
+      const unsupported = methods.filter(m => !OPENAPI_METHODS.has(m));
+      if (unsupported.length) {
+        this.diagnostics.push({ level: 'info', message: `HTTP method(s) ${unsupported.join(', ').toUpperCase()} cannot be represented in OpenAPI and were skipped`, ...loc });
+      }
+      if (!supported.length) return;
+      this.routes.push({ appId: app.appId, methods: supported, paths: paths.map(p => mergePath(app.prefix, p)), call, handlers: nodes(args.slice(2)), order });
+      return;
+    }
+
+    if (method === 'all') {
+      const paths = args.length ? this.staticPathsOf(args[0]) : undefined;
+      this.diagnostics.push({
+        level: 'info',
+        message: `app.all(${paths ? `'${paths[0]}'` : '...'}) is not documented (it matches every method). Use app.on([...methods], path, ...) to document it.`,
+        ...loc
+      });
+      return;
+    }
+
+    if (method === 'use') {
+      if (args.length === 0) return;
+      const pattern = asString(args[0]);
+      const handlers = nodes(pattern !== undefined ? args.slice(1) : args);
+      this.middlewares.push({ appId: app.appId, pattern: mergePath(app.prefix, pattern ?? '*'), handlers, order });
+      return;
+    }
+
+    if (method === 'route') {
+      if (args.length < 2) return;
+      const prefix = asString(args[0]);
+      const child = args[1] instanceof Node ? this.resolveApp(args[1]) : undefined;
+      if (prefix === undefined || !child) {
+        this.result.unresolved.push({
+          method: 'route',
+          path: prefix ?? text(args[0]),
+          ...loc,
+          reason: prefix === undefined ? 'Dynamic sub-router prefix' : 'Dynamic sub-router mounting is not statically traceable'
+        });
+        return;
+      }
+      if (child.appId === app.appId) return;
+      // A basePath on the mounted router is already part of its route paths
+      this.mounts.push({ parent: app.appId, prefix: mergePath(app.prefix, prefix), child: child.appId, order, call });
+      return;
+    }
+
+    if (method === 'onError') {
+      if (args[0] instanceof Node) this.errorHandlers.set(app.appId, args[0]);
+      return;
+    }
+
+    if (method === 'mount') {
+      const prefix = args.length ? asString(args[0]) : undefined;
+      this.result.unresolved.push({
+        method: 'mount',
+        path: prefix ?? (args.length ? text(args[0]) : ''),
+        ...loc,
+        reason: 'app.mount() attaches a non-Hono application; its routes cannot be documented'
+      });
+    }
+  }
+
+  private staticPathsOf(value: BoundValue | undefined): string[] | undefined {
+    if (typeof value === 'string') return [value];
+    if (Array.isArray(value)) {
+      const out = value.map(asString);
+      return out.length && out.every((v): v is string => v !== undefined) ? out : undefined;
+    }
+    return value ? this.staticPaths(value) : undefined;
+  }
+
+  private staticPaths(node: Node): string[] | undefined {
+    const value = evaluateStatic(node);
+    if (typeof value === 'string') return [value];
+    if (Array.isArray(value) && value.length && value.every(v => typeof v === 'string')) return value as string[];
+    return undefined;
+  }
+
+  private previousChainPath(receiver: Node): string[] | undefined {
+    const target = unwrapExpression(receiver);
+    if (!Node.isCallExpression(target)) return undefined;
+    const callee = unwrapExpression(target.getExpression());
+    if (!Node.isPropertyAccessExpression(callee)) return undefined;
+    const name = callee.getName();
+    const args = target.getArguments();
+    if (HTTP_METHODS.includes(name) && args.length) {
+      return this.staticPaths(args[0]) ?? this.previousChainPath(callee.getExpression());
+    }
+    if (name === 'on' && args.length > 1) return this.staticPaths(args[1]);
+    return undefined;
+  }
+
+  // -------------------------------------------------------------------------
+  // App identity
+  // -------------------------------------------------------------------------
+
+  /**
+   * Resolves an expression to the Hono app it refers to. Returns undefined if the expression is not a Hono app,
+   * which is what keeps `c.get('user')`, `map.get(key)`, `headers.get(...)` from being treated as routes.
+   */
+  private resolveApp(raw: Node, depth = 0): AppRef | undefined {
+    const node = unwrapExpression(raw);
+    if (this.appCache.has(node)) return this.appCache.get(node) ?? undefined;
+    if (depth > 30) return undefined;
+    this.appCache.set(node, null); // cycle guard
+    const result = this.resolveAppUncached(node, depth);
+    this.appCache.set(node, result ?? null);
+    return result;
+  }
+
+  private resolveAppUncached(node: Node, depth: number): AppRef | undefined {
+    if (Node.isNewExpression(node)) {
+      const verdict = isHonoType(node);
+      if (verdict === true || (verdict === undefined && /Hono$/.test(node.getExpression().getText()))) {
+        return this.originate(node);
+      }
+      return undefined;
+    }
+
+    if (Node.isCallExpression(node)) {
+      const callee = unwrapExpression(node.getExpression());
+      if (Node.isPropertyAccessExpression(callee) && CHAIN_METHODS.has(callee.getName())) {
+        const base = this.resolveApp(callee.getExpression(), depth + 1);
+        if (!base) return undefined;
+        if (callee.getName() === 'basePath') {
+          const prefix = evaluateStaticString(node.getArguments()[0]);
+          if (prefix === undefined) {
+            this.diagnostics.push({ level: 'warning', message: 'Dynamic basePath() prefix cannot be resolved; routes are documented without it', ...describeLocation(node) });
+            return base;
           }
-       } else {
-          canResolve = false; break;
-       }
-       resolvedPath += spanVal + span.getLiteral().getLiteralText();
-     }
-     if (canResolve) {
-        path = resolvedPath;
-     }
-  }
-
-  if (!path) {
-    // Dynamic path
-    result.unresolved.push({
-      method: methodName,
-      path: 'unknown',
-      sourceFile: sourceFile.getFilePath(),
-      sourceLine: callExpr.getStartLineNumber(),
-      reason: 'Dynamic route path'
-    });
-    return;
-  }
-
-  // JSDoc
-  const hints = extractJSDocHints(callExpr);
-  if (hints.ignore) return;
-
-  const route: IRRoute = {
-    appId,
-    method: methodName,
-    path: normalizePath(path),
-    pathParams: extractPathParams(path),
-    responses: [],
-    sourceFile: sourceFile.getFilePath(),
-    sourceLine: callExpr.getStartLineNumber(),
-    summary: hints.summary,
-    description: hints.description,
-    tags: hints.tags,
-    security: hints.security,
-    deprecated: hints.deprecated
-  };
-
-  // Find zValidator and typed calls within the arguments
-  for (let i = 1; i < args.length; i++) {
-    const handler = args[i];
-    if (Node.isArrowFunction(handler) || Node.isFunctionExpression(handler) || Node.isIdentifier(handler)) {
-      // Find typed() calls in handler body
-      const typedResponses = extractTypedResponse(handler, typeChecker);
-      if (typedResponses.length > 0) {
-        route.responses.push(...typedResponses);
+          return { appId: base.appId, prefix: mergePath(base.prefix, prefix) };
+        }
+        return base;
       }
-    } else if (Node.isCallExpression(handler)) {
-      // Might be zValidator()
-      const validator = extractValidator(handler, typeChecker);
-      if (validator) {
-        if (validator.target === 'json') {
-          route.requestBody = validator.schema;
-          route.requestBodyType = 'json';
+      // Factories: createApp(), factory.createApp(), makeRouter() ...
+      return isHonoType(node) === true ? this.originate(node) : undefined;
+    }
+
+    if (Node.isIdentifier(node) || Node.isPropertyAccessExpression(node)) {
+      const decl = resolveDeclaration(node);
+      if (!decl) return undefined;
+
+      if (Node.isVariableDeclaration(decl)) {
+        const init = decl.getInitializer();
+        if (init) {
+          const viaInit = this.resolveApp(init, depth + 1);
+          if (viaInit) return viaInit;
         }
-        else if (validator.target === 'form') {
-          route.requestBody = validator.schema;
-          route.requestBodyType = 'form';
+        const verdict = isHonoType(node);
+        if (verdict === true || (verdict === undefined && /\bHono\b/.test(decl.getTypeNode()?.getText() ?? ''))) {
+          return this.originate(decl);
         }
-        else if (validator.target === 'query') route.querySchema = validator.schema;
-        else if (validator.target === 'header') route.headerSchema = validator.schema;
-        // params are handled by extracting from path, but we can also use validator schema if provided
+        return undefined;
+      }
+      if (Node.isExportAssignment(decl)) return this.resolveApp(decl.getExpression(), depth + 1);
+      if (Node.isPropertyAssignment(decl)) {
+        const init = decl.getInitializer();
+        return init ? this.resolveApp(init, depth + 1) : undefined;
+      }
+      if (Node.isParameterDeclaration(decl) || Node.isPropertyDeclaration(decl) || Node.isPropertySignature(decl)) {
+        const verdict = isHonoType(node);
+        if (verdict === true || (verdict === undefined && /\bHono\b/.test(decl.getTypeNode()?.getText() ?? ''))) {
+          if (Node.isPropertyDeclaration(decl) && decl.getInitializer()) {
+            const viaInit = this.resolveApp(decl.getInitializer()!, depth + 1);
+            if (viaInit) return viaInit;
+          }
+          return this.originate(decl);
+        }
+        return undefined;
       }
     }
+    return undefined;
   }
 
-  if (hints.override) {
-    // Merge override JSON
-    route.openapiOverride = hints.override;
+  /**
+   * Apps served from the entry files: `export default app`, `export default { fetch: app.fetch }`,
+   * `serve({ fetch: app.fetch })`, `Deno.serve(app.fetch)`, `handle(app)`, `export const app = ...`.
+   */
+  private findServedApps(entryFiles: SourceFile[]): Set<string> {
+    const served = new Set<string>();
+    const add = (node: Node | undefined) => {
+      if (!node) return;
+      const app = this.resolveApp(node);
+      if (app) served.add(app.appId);
+    };
+    for (const file of entryFiles) {
+      file.forEachDescendant(node => {
+        if (Node.isExportAssignment(node)) {
+          add(node.getExpression());
+        } else if (Node.isPropertyAccessExpression(node) && SERVE_MEMBERS.has(node.getName())) {
+          add(node.getExpression());
+        } else if (Node.isCallExpression(node)) {
+          const callee = unwrapExpression(node.getExpression());
+          if (Node.isPropertyAccessExpression(callee) && CHAIN_METHODS.has(callee.getName())) return;
+          node.getArguments().forEach(add);
+        }
+      });
+      // The entry's own exports (`export const app`, `export { app }`), not re-exports (`export * from './x'`),
+      // which make a barrel file look like a server.
+      for (const statement of file.getVariableStatements()) {
+        if (statement.isExported()) statement.getDeclarations().forEach(d => add(d.getNameNode()));
+      }
+      for (const decl of file.getExportDeclarations()) {
+        if (decl.getModuleSpecifier() || decl.isTypeOnly()) continue;
+        for (const spec of decl.getNamedExports()) if (!spec.isTypeOnly()) add(spec.getNameNode());
+      }
+    }
+    return served;
   }
 
-  result.resolved.push(route);
+  private describeApp(appId: string): string {
+    const origin = this.appOrigins.get(appId);
+    if (!origin) return appId;
+    const { sourceFile, sourceLine } = describeLocation(origin);
+    return `${path.relative(process.cwd(), sourceFile) || sourceFile}:${sourceLine}`;
+  }
+
+  private originate(node: Node): AppRef {
+    const appId = nodeKey(node);
+    if (!this.appOrigins.has(appId)) this.appOrigins.set(appId, node);
+    return { appId, prefix: '' };
+  }
+
+  private routerTags(appId: string): string[] | undefined {
+    if (!this.routerTagCache.has(appId)) {
+      const origin = this.appOrigins.get(appId);
+      this.routerTagCache.set(appId, origin ? extractRouterHints(origin, this.diagnostics).tags : undefined);
+    }
+    return this.routerTagCache.get(appId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Mount resolution
+  // -------------------------------------------------------------------------
+
+  private expandRoots(): ExpandedRoute[] {
+    const appIds = new Set<string>([
+      ...this.routes.map(r => r.appId),
+      ...this.mounts.map(m => m.parent),
+      ...this.mounts.map(m => m.child)
+    ]);
+    const mountedChildren = new Set(this.mounts.map(m => m.child));
+    const unmounted = [...appIds].filter(id => !mountedChildren.has(id));
+
+    let roots: string[];
+    if (this.options.entryFiles) {
+      // Entry mode: the apps the entry serves. Re-exported sub-routers are mounted by them, so not roots.
+      const served = this.findServedApps(this.options.entryFiles);
+      this.result.servedApps = served.size;
+      roots = [...served].filter(id => !mountedChildren.has(id));
+      if (!roots.length) roots = [...served];
+    } else {
+      roots = unmounted;
+    }
+
+    const reachable = new Set<string>();
+    const mark = (id: string) => {
+      if (reachable.has(id)) return;
+      reachable.add(id);
+      this.mounts.filter(m => m.parent === id).forEach(m => mark(m.child));
+    };
+    roots.forEach(mark);
+
+    if (this.options.entryFiles) {
+      const orphans = [...appIds].filter(id => !reachable.has(id));
+      if (orphans.length && roots.length) {
+        this.diagnostics.push({
+          level: 'warning',
+          message: `${orphans.length === 1 ? 'A router is' : `${orphans.length} routers are`} never mounted into the app served from the entry, so ${orphans.length === 1 ? 'it is' : 'they are'} not documented: ${orphans.map(id => this.describeApp(id)).join(', ')}`
+        });
+      }
+    } else {
+      // Apps that are only mounted inside a cycle are never reachable from a root: document them standalone.
+      for (const id of appIds) {
+        if (!reachable.has(id)) {
+          roots.push(id);
+          mark(id);
+        }
+      }
+      if (roots.length > 1) {
+        this.diagnostics.push({
+          level: 'info',
+          message: `${roots.length} apps/routers are not mounted anywhere and are documented at the root: ${roots.map(id => this.describeApp(id)).join(', ')}. Set \`entry\` in the config to document only what your server serves.`
+        });
+      }
+    }
+
+    const out: ExpandedRoute[] = [];
+    for (const root of roots) out.push(...this.expandApp(root, [root]));
+    return out;
+  }
+
+  private expandApp(appId: string, stack: string[]): ExpandedRoute[] {
+    const out: ExpandedRoute[] = [];
+    const routerTags = this.routerTags(appId);
+    for (const raw of this.routes.filter(r => r.appId === appId)) {
+      for (const method of raw.methods) {
+        for (const path of raw.paths) out.push({ raw, method, path, order: raw.order, routerTags });
+      }
+    }
+    for (const mount of this.mounts.filter(m => m.parent === appId)) {
+      if (stack.includes(mount.child)) {
+        this.diagnostics.push({ level: 'warning', message: 'Circular app.route() mounting detected; the cycle was ignored', ...describeLocation(mount.call) });
+        continue;
+      }
+      for (const child of this.expandApp(mount.child, [...stack, mount.child])) {
+        // The closest router's tags win; fall back to this router's tags
+        out.push({ ...child, path: mergePath(mount.prefix, child.path), order: mount.order, routerTags: child.routerTags ?? routerTags });
+      }
+    }
+
+    if (this.errorHandlers.has(appId)) {
+      for (const route of out) route.errorHandlerApp ??= appId;
+    }
+
+    // Apply this app's `use()` middleware (closest registration before the route wins)
+    const middlewares = this.middlewares.filter(m => m.appId === appId);
+    if (middlewares.length) {
+      for (const route of out) {
+        if (route.middlewareSecurity) continue;
+        for (let i = middlewares.length - 1; i >= 0; i--) {
+          const mw = middlewares[i];
+          if (!registeredBefore(mw.order, route.order) || !patternMatches(mw.pattern, route.path)) continue;
+          const sec = this.middlewareSecurity(mw);
+          if (sec) {
+            route.middlewareSecurity = sec;
+            break;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private handlerOptions(): HandlerAnalysisOptions {
+    return {
+      zod: { registry: this.registry, diagnostics: this.diagnostics },
+      validatorNames: this.options.validators,
+      inferResponses: this.options.inferResponses,
+      security: this.security
+    };
+  }
+
+  /**
+   * Responses for thrown errors. With an `onError` handler the body is what that handler returns for the status
+   * (or for any status, when it passes `err.status` through). Without one, Hono answers an HTTPException with
+   * its message as text and any other error with 500, so only HTTPExceptions are documented.
+   */
+  private errorResponses(thrown: ThrownError[], errorHandlerApp: string | undefined): IRResponse[] {
+    const out: IRResponse[] = [];
+    let handled: ErrorHandlerResponse[] | undefined;
+    if (errorHandlerApp) {
+      handled = this.errorHandlerCache.get(errorHandlerApp);
+      if (!handled) {
+        handled = collectErrorHandlerResponses(this.errorHandlers.get(errorHandlerApp)!, this.handlerOptions());
+        this.errorHandlerCache.set(errorHandlerApp, handled);
+      }
+    }
+    for (const error of thrown) {
+      for (const status of error.statuses) {
+        if (!handled) {
+          if (!error.httpException) continue;
+          out.push({ statusCode: status, description: error.message, schema: { jsonSchema: { type: 'string' }, isAnonymous: true }, contentType: 'text/plain', source: 'inferred' });
+          continue;
+        }
+        const exact = handled.filter(h => h.statuses !== 'any' && h.statuses.includes(status));
+        const matches = exact.length ? exact : handled.filter(h => h.statuses === 'any');
+        if (!matches.length) {
+          out.push({ statusCode: status, description: error.message, source: 'inferred' });
+          continue;
+        }
+        for (const match of matches) out.push({ ...match.response, statusCode: status, description: error.message });
+      }
+    }
+    return out;
+  }
+
+  private middlewareSecurity(mw: MiddlewareRecord): SecurityRequirement[] | undefined {
+    for (const handler of mw.handlers) {
+      const sec = this.security.resolve(handler);
+      if (sec) return sec;
+    }
+    return undefined;
+  }
+
+  // -------------------------------------------------------------------------
+  // IR construction
+  // -------------------------------------------------------------------------
+
+  private buildRoutes(expanded: ExpandedRoute[]): IRRoute[] {
+    const analysisCache = new Map<RawRoute, { analysis: HandlerAnalysis; hints: JSDocHints }>();
+    const routes: IRRoute[] = [];
+    const seen = new Map<string, IRRoute>();
+
+    for (const item of expanded) {
+      let cached = analysisCache.get(item.raw);
+      if (!cached) {
+        const hints = extractJSDocHints(item.raw.call, this.diagnostics);
+        const analysis = hints.ignore ? { validators: [], responses: [] } : analyzeHandlers(item.raw.handlers, this.handlerOptions());
+        if (!hints.ignore && hints.responses?.length) analysis.responses.push(...this.jsdocResponses(item.raw.call, hints));
+        cached = { analysis, hints };
+        analysisCache.set(item.raw, cached);
+      }
+      const { analysis, hints } = cached;
+      if (hints.ignore) continue;
+
+      for (const variant of toOpenApiPaths(item.path)) {
+        const loc = describeLocation(item.raw.call);
+        const route: IRRoute = {
+          appId: item.raw.appId,
+          method: item.method,
+          path: variant.path,
+          pathParams: variant.params,
+          pathParamPatterns: Object.keys(variant.patterns).length ? variant.patterns : undefined,
+          responses: [...analysis.responses, ...this.errorResponses(analysis.thrown ?? [], item.errorHandlerApp)].map(r => ({ ...r })),
+          sourceFile: loc.sourceFile,
+          sourceLine: loc.sourceLine,
+          operationId: hints.operationId,
+          summary: hints.summary,
+          description: hints.description,
+          tags: hints.tags ?? item.routerTags,
+          deprecated: hints.deprecated,
+          security: hints.security ?? analysis.security ?? item.middlewareSecurity,
+          openapiOverride: hints.override
+        };
+        for (const validator of analysis.validators) {
+          switch (validator.target) {
+            case 'json':
+              route.requestBody = validator.schema;
+              route.requestBodyType = 'json';
+              break;
+            case 'form':
+              route.requestBody = validator.schema;
+              route.requestBodyType = 'form';
+              break;
+            case 'query':
+              route.querySchema = validator.schema;
+              break;
+            case 'header':
+              route.headerSchema = validator.schema;
+              break;
+            case 'param':
+              route.paramSchema = validator.schema;
+              break;
+            case 'cookie':
+              route.cookieSchema = validator.schema;
+              break;
+          }
+        }
+
+        const key = `${route.method} ${route.path}`;
+        const existing = seen.get(key);
+        if (existing) {
+          // Hono runs the first registered handler; keep it and report the duplicate.
+          if (existing.sourceFile !== route.sourceFile || existing.sourceLine !== route.sourceLine) {
+            this.result.flagged.push({
+              route,
+              reason: `Duplicate route ${route.method.toUpperCase()} ${route.path} (first defined at ${existing.sourceFile}:${existing.sourceLine}); only the first is documented`
+            });
+          }
+          continue;
+        }
+        seen.set(key, route);
+        routes.push(route);
+      }
+    }
+    return routes;
+  }
+
+  private jsdocResponses(call: CallExpression, hints: JSDocHints): IRResponse[] {
+    const out: IRResponse[] = [];
+    for (const hint of hints.responses ?? []) {
+      const response: IRResponse = { statusCode: hint.status, description: hint.description, source: 'jsdoc' };
+      if (hint.schemaName) {
+        const nameNode = this.findInScope(call, hint.schemaName);
+        if (!nameNode) {
+          this.diagnostics.push({ level: 'warning', message: `@response schema "${hint.schemaName}" was not found in scope`, ...describeLocation(call) });
+        } else {
+          const { schema } = extractZodSchemaWithMeta(nameNode, { registry: this.registry, diagnostics: this.diagnostics });
+          response.schema = { name: hint.schemaName, jsonSchema: schema, isAnonymous: true };
+          response.contentType = 'application/json';
+        }
+      }
+      out.push(response);
+    }
+    return out;
+  }
+
+  private findInScope(node: Node, name: string): Node | undefined {
+    try {
+      const symbols = this.project.getTypeChecker().getSymbolsInScope(node, ts.SymbolFlags.Value | ts.SymbolFlags.Alias);
+      const symbol = symbols.find(s => s.getName() === name);
+      const decl = symbol?.getDeclarations()[0];
+      if (!decl) return undefined;
+      if (Node.isVariableDeclaration(decl)) return decl.getNameNode();
+      if (Node.isImportSpecifier(decl)) return decl.getAliasNode() ?? decl.getNameNode();
+      if (Node.isImportClause(decl)) return decl.getDefaultImport();
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
 }
 
-function normalizePath(p: string): string {
-  // Convert Hono /:id to OpenAPI /{id}
-  return p.replace(/:([a-zA-Z0-9_]+)/g, '{$1}');
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * true  -> structurally a Hono instance
+ * false -> resolvable type that is not a Hono instance (Map, Context, Headers, ...)
+ * undefined -> type could not be resolved (e.g. hono types not installed): caller decides by syntax
+ */
+function isHonoType(node: Node): boolean | undefined {
+  try {
+    const type = node.getType().getNonNullableType();
+    if (type.isAny() || type.isUnknown()) return undefined;
+    const has = (name: string) => !!type.getProperty(name);
+    return has('route') && has('basePath') && has('fetch') && has('get') && has('use');
+  } catch {
+    return undefined;
+  }
 }
 
-function extractPathParams(p: string): string[] {
-  const matches = p.match(/:([a-zA-Z0-9_]+)/g) || [];
-  const matchesBraces = p.match(/{([a-zA-Z0-9_]+)}/g) || [];
-  
-  const params = [
-    ...matches.map(m => m.slice(1)),
-    ...matchesBraces.map(m => m.slice(1, -1))
-  ];
-  
-  // Remove duplicates just in case
-  return Array.from(new Set(params));
+function registeredBefore(a: Order, b: Order): boolean {
+  // Across files the registration order is unknown; assume the middleware applies.
+  return a.file !== b.file || a.pos < b.pos;
 }
+
+/** Hono's mergePath: joins a prefix and a sub-path the way app.route()/basePath() do. */
+export function mergePath(base: string, sub: string): string {
+  if (!base || base === '/') {
+    if (!sub) return '/';
+    return sub.startsWith('/') || sub === '*' ? sub : `/${sub}`;
+  }
+  const normalizedBase = base.startsWith('/') ? base : `/${base}`;
+  if (!sub || sub === '/') return normalizedBase;
+  const trimmedBase = normalizedBase.endsWith('/') ? normalizedBase.slice(0, -1) : normalizedBase;
+  const trimmedSub = sub.startsWith('/') ? sub.slice(1) : sub;
+  return `${trimmedBase}/${trimmedSub}`;
+}
+
+/** Does a `use()` pattern (Hono syntax) apply to a route path (Hono syntax)? */
+export function patternMatches(pattern: string, path: string): boolean {
+  if (pattern === '*' || pattern === '/*') return true;
+  const parts = pattern.split('/').map(segment => {
+    if (segment === '*') return '[^]*';
+    if (segment.startsWith(':')) return '[^/]+';
+    return segment.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^]*');
+  });
+  let source = parts.join('/');
+  // `/api/*` also matches `/api`
+  if (source.endsWith('/[^]*')) source = `${source.slice(0, -'/[^]*'.length)}(?:/[^]*)?`;
+  try {
+    return new RegExp(`^${source}$`).test(path);
+  } catch {
+    return false;
+  }
+}
+
+export interface OpenApiPathVariant {
+  path: string;
+  params: string[];
+  patterns: Record<string, string>;
+}
+
+/**
+ * Converts a Hono path to OpenAPI path(s):
+ *   /users/:id            -> /users/{id}
+ *   /posts/:id{[0-9]+}    -> /posts/{id}            (pattern: [0-9]+)
+ *   /api/animal/:type?    -> /api/animal and /api/animal/{type}   (OpenAPI has no optional path params)
+ */
+export function toOpenApiPaths(honoPath: string): OpenApiPathVariant[] {
+  const segments = honoPath.split('/');
+  let variants: OpenApiPathVariant[] = [{ path: '', params: [], patterns: {} }];
+
+  segments.forEach((segment, index) => {
+    if (index === 0 && segment === '') return;
+    const match = segment.match(/^:([^{}?]+)(?:\{(.+)\})?(\?)?$/);
+    if (!match) {
+      variants = variants.map(v => ({ ...v, path: `${v.path}/${segment}` }));
+      return;
+    }
+    const [, name, pattern, optional] = match;
+    const withParam = variants.map(v => ({
+      path: `${v.path}/{${name}}`,
+      params: [...v.params, name],
+      patterns: pattern ? { ...v.patterns, [name]: pattern } : v.patterns
+    }));
+    variants = optional ? [...variants, ...withParam] : withParam;
+  });
+
+  return variants.map(v => ({ ...v, path: v.path === '' ? '/' : v.path }));
+}
+
+// Kept for backwards compatibility
+export function normalizePath(p: string): string {
+  const variants = toOpenApiPaths(p);
+  return variants[variants.length - 1].path;
+}
+
+export function extractPathParams(p: string): string[] {
+  const variants = toOpenApiPaths(p);
+  return variants[variants.length - 1].params;
+}
+

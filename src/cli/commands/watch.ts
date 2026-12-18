@@ -1,57 +1,84 @@
-import { Project } from 'ts-morph';
+import * as path from 'path';
 import * as chokidar from 'chokidar';
 import { loadConfig } from '../../config/loader';
-import { runScanner } from '../../scanner';
-import { assembleOpenAPI } from '../../core/openapi-assembler';
-import { writeJson } from '../../core/output/json-writer';
-import { writeYaml } from '../../core/output/yaml-writer';
-import { writeSwaggerUi } from '../../core/output/swagger-ui';
+import { scanSetup, setupProject, writeOutputs } from '../../core/pipeline';
+import { printDiagnostics, printUnresolved } from '../report';
+import type { GlobalOptions } from '../report';
 
-export async function watchAction() {
-  const config = await loadConfig();
+export async function watchAction(options: GlobalOptions & { verbose?: boolean } = {}) {
+  const config = await loadConfig(process.cwd(), options.config);
+  const setup = setupProject(config);
+  const { project } = setup;
+  const outputDir = path.resolve(config.rootDir, config.outputDir);
 
-  const project = new Project();
-  config.include.forEach(pattern => project.addSourceFilesAtPaths(pattern));
+  const regenerate = () => {
+    try {
+      // Re-collects the files each time: in entry mode a change can add or drop imports
+      const { scan, document, diagnostics, syntaxErrors } = scanSetup(config, setup);
+      if (syntaxErrors.length) {
+        // Usually a file saved mid-edit: don't publish half-parsed routes
+        const where = syntaxErrors.map(e => `${path.relative(process.cwd(), e.sourceFile ?? '')}:${e.sourceLine ?? ''}`).join(', ');
+        console.warn(`[${new Date().toLocaleTimeString()}] Syntax error in ${where}; keeping the previous docs.`);
+        return;
+      }
+      writeOutputs(document, config);
+      console.log(`[${new Date().toLocaleTimeString()}] Docs updated: ${scan.resolved.length} route(s).`);
+      printUnresolved(scan);
+      printDiagnostics(diagnostics, options.verbose);
+    } catch (e: any) {
+      console.error('Error regenerating docs:', e?.message ?? e);
+    }
+  };
 
   console.log('Initial generation...');
-  generate(project, config);
+  regenerate();
 
-  console.log('Watching for changes...');
-  const watcher = chokidar.watch(config.include, {
-    ignored: config.exclude,
+  // Entry mode can reach any file in the project through imports, so watch all source files
+  const watched = setup.mode === 'entry' ? ['**/*.{ts,tsx,mts,cts,js,mjs,cjs}'] : config.include ?? ['src/**/*.ts'];
+  const watcher = chokidar.watch(watched, {
+    cwd: config.rootDir,
+    ignored: [
+      ...config.exclude,
+      '**/node_modules/**',
+      '**/.git/**',
+      '**/*.d.ts',
+      `${path.relative(config.rootDir, outputDir).split(path.sep).join('/')}/**`
+    ],
+    ignoreInitial: true,
     persistent: true
   });
 
-  let debounceTimer: NodeJS.Timeout | null = null;
+  let timer: NodeJS.Timeout | undefined;
+  const schedule = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(regenerate, 250);
+  };
 
-  watcher.on('change', path => {
-    console.log(`File changed: ${path}`);
-    
-    // Refresh the source file in ts-morph
-    const sourceFile = project.getSourceFile(path);
-    if (sourceFile) {
-      sourceFile.refreshFromFileSystemSync();
-    } else {
-      project.addSourceFileAtPath(path);
+  watcher.on('all', (event, relPath) => {
+    const filePath = path.resolve(config.rootDir, relPath);
+    try {
+      const sf = project.getSourceFile(filePath);
+      if (event === 'unlink') {
+        if (sf) project.removeSourceFile(sf);
+      } else if (event === 'change') {
+        // Files not in the project yet are picked up by the next collect() if something imports them
+        if (sf) sf.refreshFromFileSystemSync();
+        else if (setup.mode === 'entry') return;
+      } else if (event !== 'add') {
+        return;
+      }
+    } catch (e: any) {
+      console.error(`Could not reload ${relPath}: ${e?.message ?? e}`);
+      return;
     }
-
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
-      console.log('Regenerating docs...');
-      generate(project, config);
-    }, 250);
+    console.log(`${event}: ${relPath}`);
+    schedule();
   });
-}
 
-function generate(project: Project, config: any) {
-  try {
-    const result = runScanner(project);
-    const doc = assembleOpenAPI(result.resolved, config);
-    if (config.formats.includes('json')) writeJson(doc, config.outputDir);
-    if (config.formats.includes('yaml')) writeYaml(doc, config.outputDir);
-    writeSwaggerUi(config.outputDir);
-    console.log('Docs updated successfully.');
-  } catch (e) {
-    console.error('Error regenerating docs:', e);
-  }
+  console.log('Watching for changes... (Ctrl+C to stop)');
+  const stop = () => {
+    watcher.close().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
 }

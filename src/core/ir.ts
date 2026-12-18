@@ -1,20 +1,32 @@
 import type { OpenAPIV3 } from 'openapi-types';
 
+export type SecurityRequirement = OpenAPIV3.SecurityRequirementObject;
+
 export interface IRRoute {
   appId?: string;
   method: string;
+  /** OpenAPI-style path, e.g. `/users/{id}` */
   path: string;
   pathParams: string[];
+  /** Extra info about path params (regex constraints from Hono's `:id{[0-9]+}` syntax). */
+  pathParamPatterns?: Record<string, string>;
   operationId?: string;
   summary?: string;
   description?: string;
   tags?: string[];
-  security?: any[];
+  /**
+   * `undefined` = inherit the document-level security,
+   * `[]` = explicitly public,
+   * otherwise the requirements for this operation.
+   */
+  security?: SecurityRequirement[];
   deprecated?: boolean;
   requestBody?: IRSchema;
   requestBodyType?: 'json' | 'form';
   querySchema?: IRSchema;
   headerSchema?: IRSchema;
+  paramSchema?: IRSchema;
+  cookieSchema?: IRSchema;
   responses: IRResponse[];
   sourceFile: string;
   sourceLine: number;
@@ -32,12 +44,31 @@ export interface IRResponse {
   statusCode: number | string;
   schema?: IRSchema;
   description?: string;
+  /** Defaults to application/json when a schema is present. */
+  contentType?: string;
+  /** Where this response came from: an explicit typed() call, an inferred c.json(), a JSDoc tag, ... */
+  source?: 'typed' | 'inferred' | 'jsdoc';
+}
+
+export interface Diagnostic {
+  level: 'warning' | 'info';
+  message: string;
+  sourceFile?: string;
+  sourceLine?: number;
 }
 
 export interface ValidationResult {
   resolved: IRRoute[];
   flagged: FlaggedRoute[];
   unresolved: UnresolvedRoute[];
+  /** Named schemas collected while extracting (referenced via `#/components/schemas/<name>`). */
+  components?: Record<string, any>;
+  /** Security schemes synthesized from auto-detected auth middleware (e.g. hono/bearer-auth). */
+  detectedSecuritySchemes?: Record<string, any>;
+  /** Non-fatal problems found while scanning (unsupported Zod methods, unknown security schemes, ...). */
+  diagnostics?: Diagnostic[];
+  /** Entry mode only: how many apps the entry files serve (0 = no app found in the entry). */
+  servedApps?: number;
 }
 
 export interface FlaggedRoute {

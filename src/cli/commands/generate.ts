@@ -1,46 +1,34 @@
-import { Project } from 'ts-morph';
+import * as path from 'path';
 import { loadConfig } from '../../config/loader';
-import { runScanner } from '../../scanner';
-import { assembleOpenAPI } from '../../core/openapi-assembler';
-import { writeJson } from '../../core/output/json-writer';
-import { writeYaml } from '../../core/output/yaml-writer';
-import { writeSwaggerUi } from '../../core/output/swagger-ui';
+import { scanWithConfig, writeOutputs } from '../../core/pipeline';
+import { printDiagnostics, printUnresolved, unresolvedPercent } from '../report';
+import type { GlobalOptions } from '../report';
 
-export async function generateAction() {
-  console.log('Loading config...');
-  const config = await loadConfig();
+export interface GenerateCommandOptions extends GlobalOptions {
+  strict?: boolean;
+  verbose?: boolean;
+}
 
-  console.log('Parsing project files...');
-  const project = new Project();
-  
-  const allPatterns = [
-    ...config.include,
-    ...config.exclude.map(pattern => pattern.startsWith('!') ? pattern : `!${pattern}`)
-  ];
-  project.addSourceFilesAtPaths(allPatterns);
+export async function generateAction(options: GenerateCommandOptions = {}) {
+  const config = await loadConfig(process.cwd(), options.config);
 
   console.log('Scanning Hono routes...');
-  const validationResult = runScanner(project);
+  const { scan, document, diagnostics } = scanWithConfig(config);
 
-  console.log(`Found ${validationResult.resolved.length} resolved routes.`);
-  if (validationResult.unresolved.length > 0) {
-    console.warn(`Warning: Found ${validationResult.unresolved.length} unresolved routes.`);
-  }
+  const operations = Object.values(document.paths).reduce((n, item) => n + Object.keys(item ?? {}).length, 0);
+  console.log(`Found ${scan.resolved.length} route(s) -> ${operations} operation(s), ${Object.keys(document.components?.schemas ?? {}).length} schema(s).`);
+  printUnresolved(scan);
+  printDiagnostics(diagnostics, options.verbose);
 
-  console.log('Assembling OpenAPI specification...');
-  const doc = assembleOpenAPI(validationResult.resolved, config);
+  const files = writeOutputs(document, config);
+  console.log(`\nWrote:\n${files.map(f => `  ${path.relative(process.cwd(), f) || f}`).join('\n')}`);
 
-  console.log(`Writing outputs to ${config.outputDir}...`);
-  if (config.formats.includes('json')) {
-    writeJson(doc, config.outputDir);
+  if (options.strict) {
+    const percent = unresolvedPercent(scan);
+    const warnings = diagnostics.filter(d => d.level === 'warning').length;
+    if (percent > config.unresolvedThreshold || warnings > 0) {
+      console.error(`\n--strict: failing (${percent.toFixed(1)}% unresolved, threshold ${config.unresolvedThreshold}%; ${warnings} warning(s)).`);
+      process.exitCode = 1;
+    }
   }
-  if (config.formats.includes('yaml')) {
-    writeYaml(doc, config.outputDir);
-  }
-  
-  if (config.swaggerUi) {
-    writeSwaggerUi(config.outputDir);
-  }
-  
-  console.log('Done!');
 }

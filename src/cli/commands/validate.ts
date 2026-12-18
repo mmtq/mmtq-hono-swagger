@@ -1,34 +1,34 @@
-import { Project } from 'ts-morph';
 import { loadConfig } from '../../config/loader';
-import { runScanner } from '../../scanner';
+import { scanWithConfig } from '../../core/pipeline';
+import { printDiagnostics, printUnresolved, unresolvedPercent } from '../report';
+import type { GlobalOptions } from '../report';
 
-export async function validateAction(options: { ci?: boolean }) {
-  const config = await loadConfig();
+export interface ValidateCommandOptions extends GlobalOptions {
+  ci?: boolean;
+  verbose?: boolean;
+}
 
-  const project = new Project();
-  config.include.forEach(pattern => project.addSourceFilesAtPaths(pattern));
+export async function validateAction(options: ValidateCommandOptions = {}) {
+  const config = await loadConfig(process.cwd(), options.config);
+  const { scan, diagnostics } = scanWithConfig(config);
 
-  const validationResult = runScanner(project);
-
-  const total = validationResult.resolved.length + validationResult.unresolved.length;
-  console.log(`Validation Results:`);
-  console.log(`- Resolved: ${validationResult.resolved.length}`);
-  console.log(`- Unresolved: ${validationResult.unresolved.length}`);
-
-  if (validationResult.unresolved.length > 0) {
-    console.log('\nUnresolved Routes:');
-    validationResult.unresolved.forEach(r => {
-      console.log(`  [${r.method.toUpperCase()}] ${r.path} - ${r.reason} (${r.sourceFile}:${r.sourceLine})`);
-    });
+  console.log('Validation results:');
+  console.log(`- Resolved:   ${scan.resolved.length}`);
+  console.log(`- Unresolved: ${scan.unresolved.length}`);
+  console.log(`- Warnings:   ${diagnostics.filter(d => d.level === 'warning').length}`);
+  if (scan.resolved.length + scan.unresolved.length === 0) {
+    console.warn('\nNo routes were found. Check `entry` (the file that serves your app) or `include` in your config.');
   }
+  printUnresolved(scan);
+  printDiagnostics(diagnostics, options.verbose);
 
   if (options.ci) {
-    const unresolvedPercent = (validationResult.unresolved.length / total) * 100;
-    if (unresolvedPercent > config.unresolvedThreshold) {
-      console.error(`\nCI Check Failed: Unresolved routes (${unresolvedPercent.toFixed(2)}%) exceed threshold (${config.unresolvedThreshold}%).`);
-      process.exit(1);
+    const percent = unresolvedPercent(scan);
+    if (percent > config.unresolvedThreshold) {
+      console.error(`\nCI check failed: unresolved routes (${percent.toFixed(2)}%) exceed threshold (${config.unresolvedThreshold}%).`);
+      process.exitCode = 1;
     } else {
-       console.log(`\nCI Check Passed.`);
+      console.log('\nCI check passed.');
     }
   }
 }

@@ -17,7 +17,7 @@ Stop manually maintaining duplicate OpenAPI metadata! `@mmtq/hono-swagger` is a 
 npm install @mmtq/hono-swagger
 ```
 
-*(Note: Ensure that `hono` and `zod` are installed in your project as well)*
+*(Works with Hono 4 and 5, and Zod 3 and 4. The `typed()` helper has no dependency on a specific Zod version.)*
 
 ## Quick Start
 
@@ -35,13 +35,18 @@ export default {
   servers: [
     { url: 'http://localhost:3000', description: 'Local Server' }
   ],
-  include: ['src/**/*.ts'], // Where your Hono routes live
-  exclude: ['src/**/*.spec.ts'], // Files to ignore during scanning
+  entry: 'src/index.ts', // The file that serves your app (optional: detected by convention)
   outputDir: 'docs', // Where the generated openapi.json and static UI will be saved
   formats: ['json'],
   swaggerUi: true // Set to false to disable generating static Swagger UI HTML
 };
 ```
+
+**How files are found.** Like your runtime, the generator starts at the entry file and follows its imports. Only code your server actually loads is scanned, and only the app it serves is documented. Without `entry` it uses the first of: a `.ts` `module`/`main` in package.json, `src/{index,app,server,main}.ts`, the same names in the project root. A router that is imported but never mounted is reported instead of documented. If the detected file serves no app (e.g. `src/index.ts` is only a barrel), all of `src/` is scanned and a warning tells you to set `entry`.
+
+The entry file can serve the app in any of these ways: `export default app`, `export default { fetch: app.fetch }` (Bun, Workers), `serve({ fetch: app.fetch })` (Node), `Deno.serve(app.fetch)`, `handle(app)` (Lambda, Vercel), `export const app = ...`.
+
+For file-based routing (e.g. HonoX), where nothing imports the route files, set `include: ['app/routes/**/*.ts']` instead.
 
 *(Note: The CLI natively loads `.ts` configuration files out of the box using `jiti`, no need to compile it to JS or run via `tsx`!)*
 
@@ -78,12 +83,46 @@ app.get('/users/:id', zValidator('param', z.object({ id: z.string() })), (c) => 
 });
 ```
 
+Plain `c.json(data, status)` responses are documented too: their body schema is inferred from the TypeScript type of `data`. Use `typed()` when you want a named, reusable schema (`$ref`) and compile-time checking against it.
+
+#### What is detected automatically
+- `app.get/post/put/patch/delete/options/head`, `app.on([...methods], path | paths)`, chained routes (`new Hono().get(...).post(...)`), `basePath()`, and `app.route()` mounts at any depth (circular mounts are reported, not followed)
+- Any folder layout (`src/modules/<name>/{routes,controller,service,schema}.ts`, barrel `index.ts` files, default or named exports): routers, handlers and schemas are followed through imports, so nothing has to be listed in the config
+- Modules registered in loops over a constant list: `for (const m of modules) app.route(m.path, m.router)`, `modules.forEach(({ path, router }) => ...)`, `Object.entries(routers)`. A loop over a value only known at runtime (e.g. read from the file system) is reported as unresolved instead of guessed
+- Hono path syntax: `/:id`, `/:id{[0-9]+}` (becomes a `pattern`), optional `/:id?` (documented as two paths)
+- Handlers defined inline, as named functions, imported controllers, `factory.createHandlers(...)` and `createMiddleware(...)`
+- `zValidator` targets `json`, `form` (multipart / urlencoded, `z.instanceof(File)` becomes binary), `query`, `param`, `header` and `cookie`, including aliased imports, validators stored in variables, and your own wrapper functions (list extra names in `validators` if they are not found automatically)
+- Responses from `typed()`, `c.json`, `c.text`, `c.html`, `c.body`, `c.redirect`, `c.notFound` and `throw new HTTPException(status)`
+- Schemas imported from other files, re-exports, tsconfig path aliases (`@/schemas`), schema factories such as `paginated(UserSchema)`, recursive `z.lazy` schemas, and both Zod 3 and Zod 4 APIs
+
+Anything that cannot be resolved statically (for example a computed path) is reported by `generate` and `validate` instead of being guessed.
+
 #### Supported JSDoc Tags
-- `@summary <text>`
-- `@description <text>`
-- `@tags <comma, separated, tags>`
+- First line of the comment: summary. The remaining lines: description.
+- `@summary <text>` / `@description <text>`
+- `@tags <comma, separated, tags>` (or one `@tag` per tag)
+- `@operationId <id>` (otherwise generated from the method and path, always unique)
+- `@security <scheme>`: see [Authentication](#5-authentication)
+- `@public`: no authentication, overriding global or middleware security
+- `@response <status> [{SchemaName}] [description]`, e.g. `@response 404 {ErrorSchema} User not found`
 - `@deprecated`
-- `@openapi-ignore` (Hides the route from the generated documentation)
+- `@openapi-ignore`: hides the route from the generated documentation
+- `@openapi-override <json>`: deep-merged into the generated operation
+
+Chained routes can carry their own JSDoc: place the comment directly before `.post(...)`.
+
+**Router-level tags.** Put `@tags` on the statement that creates a router, and every route on it (and on routers mounted into it) inherits the tag:
+
+```typescript
+/** @tags Products */
+const products = new Hono();
+
+products.get('/', listProducts);        // tags: Products
+/** @tags Admin */
+products.delete('/:id', deleteProduct); // tags: Admin (a route's own @tags replaces the router's)
+```
+
+With nested routers, the closest router with `@tags` wins.
 
 ### 3. Serve the Swagger UI
 
@@ -114,55 +153,158 @@ npx hono-swagger generate
 
 Now start your Hono app, navigate to `/docs`, and enjoy your fully typed OpenAPI documentation!
 
-### 5. Add Authentication (Optional)
+### 5. Authentication
 
-You can easily define global security schemes (like Bearer Tokens, API Keys, or Cookies) in your `openapi.config.ts`, and then protect specific routes using the `@security` JSDoc tag!
+Define your security schemes in the config. `securityPresets` covers the common cases:
 
-**`openapi.config.ts`**
 ```typescript
-export default {
-  // ...
+import { defineConfig, securityPresets } from '@mmtq/hono-swagger';
+
+export default defineConfig({
+  info: { title: 'My API', version: '1.0.0' },
   securitySchemes: {
-    BearerAuth: {
-      type: 'http',
-      scheme: 'bearer',
-      bearerFormat: 'JWT'
-    },
-    CookieAuth: {
-      type: 'apiKey',
-      in: 'cookie',
-      name: 'session_id'
-    }
-  }
-};
+    Bearer: securityPresets.bearer({ bearerFormat: 'JWT' }),   // Authorization: Bearer <token>
+    Session: securityPresets.betterAuth(),                      // better-auth.session_token cookie
+    ApiKey: securityPresets.apiKeyHeader('x-api-key'),
+    // also: securityPresets.cookie('sid'), .basic(), .apiKeyQuery(), .oauth2(...), .openIdConnect(url)
+  },
+
+  // Optional: required by every route unless the route says otherwise
+  security: [{ Session: [] }, { Bearer: [] }],
+
+  // Optional: your own auth middleware, by name -> the scheme(s) it enforces
+  securityMiddleware: {
+    requireAuth: 'Session | Bearer',     // either is accepted
+    requireAdmin: 'Session & ApiKey',    // both are required
+  },
+});
 ```
 
-**Protecting a Route:**
+A route's security is determined in this order:
+
+1. JSDoc on the route: `@security Bearer`, `@security Session | Bearer`, `@security OAuth2 read:users`, raw JSON (`@security [{"Bearer": []}]`), or `@public`.
+2. Auth middleware passed to the route: `app.get('/me', requireAuth, handler)`.
+3. Auth middleware applied with `app.use(pattern, ...)` on the app or any parent app it is mounted in. As in Hono, middleware only applies to routes registered after it (within the same file).
+4. The global `security` from the config.
+
+Hono's built-in `bearerAuth` (`hono/bearer-auth`), `jwt` (`hono/jwt`, including `jwt({ cookie: 'name' })`), `jwk` and `basicAuth` are detected without any configuration. A matching scheme from your config is reused, otherwise one is added. Protected operations automatically get a `401` response (disable with `documentUnauthorized: false`). `validate` warns about any scheme name that is not defined.
+
+**better-auth example**
+
 ```typescript
-/**
- * @summary Fetch user profile
- * @security [{"BearerAuth": []}]
- */
-app.get('/profile', (c) => {
-  // ...
+// auth middleware
+export const requireAuth = createMiddleware(async (c, next) => {
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session) return c.json({ message: 'Unauthorized' }, 401);
+  c.set('user', session.user);
+  await next();
 });
+
+// routes
+app.on(['GET', 'POST'], '/api/auth/*', (c) => auth.handler(c.req.raw)); // add @openapi-ignore to hide it
+app.use('/api/*', requireAuth);   // mapped via securityMiddleware: { requireAuth: 'Session' }
+```
+
+**Trying authenticated requests in Swagger UI**
+- Bearer tokens and API keys: click *Authorize* and paste the value. Set `persistAuthorization: true` to keep them across reloads (they are stored in `localStorage`).
+- Cookies (better-auth, other sessions): browsers do not allow Swagger UI to set the `Cookie` header itself. Serve the docs from the same origin as the API and sign in through your app first; the browser then sends the cookie automatically. If the docs are on a different origin, pass `withCredentials: true` and enable CORS with `credentials: true` and an explicit `origin` on the API.
+
+```typescript
+app.get('/docs', swaggerUI({ url: '/docs/openapi.json', withCredentials: true, persistAuthorization: true }));
+```
+
+### 6. drizzle-zod and other generated schemas
+
+Schemas from `drizzle-zod` (`createSelectSchema`, `createInsertSchema`, `createUpdateSchema`) are supported without extra configuration:
+
+```typescript
+export const ProductInsert = createInsertSchema(products, {
+  name: (s) => s.min(3).describe('Product name'), // read: minLength 3 + description
+  price: z.number().int().positive(),             // read: used as-is, like drizzle-zod does
+}).omit({ id: true, createdAt: true });           // .omit/.pick/.extend/.partial all work
+```
+
+- The column shape (types, nullability, which fields are optional on insert/update) comes from the schema's TypeScript type.
+- Refinements written inline in the second argument are read from the code and applied per column.
+- Constraints that exist only at runtime are not included: database-level checks, and refinements built dynamically (e.g. passed in as a variable from another function). Add them with an inline refinement or `@openapi-override` if you need them in the docs.
+- `drizzle-zod` types columns through Node's `Buffer`, so the project needs `@types/node` installed; without it every column is typed as `Buffer` and the docs are wrong.
+
+The same TypeScript-type fallback applies to any schema the generator cannot read as code (a schema from a package, a helper declared in a `.d.ts`, a custom builder). It is reported as an info diagnostic (shown with `--verbose`) instead of being left empty.
+
+### 7. Response helpers, envelopes and errors
+
+Organized response code is documented without extra annotations:
+
+```typescript
+// Helpers: body and status come from the TypedResponse that c.json() returns (generics resolved per call)
+export const ok = <T>(c: Context, data: T) => c.json<ApiResponse<T>>({ success: true, message: 'OK', data });
+export const fail = (c: Context, message: string, status: 400 | 404 | 409) => c.json<ErrorResponse>({ success: false, message }, status);
+
+app.get('/users/:id', async (c) => {
+  const user = await userService.get(c.req.param('id')); // throws NotFoundError -> 404 documented
+  return ok(c, user);                                    // 200 ApiResponse<User>
+});
+
+// Errors: the status comes from the error class, the body from your onError handler
+class AppError extends Error { constructor(public status: 400 | 404 | 409, message: string) { super(message); } }
+class NotFoundError extends AppError { constructor(what: string) { super(404, `${what} not found`); } }
+app.onError((err, c) => err instanceof AppError
+  ? c.json({ success: false, message: err.message }, err.status)
+  : c.json({ success: false, message: 'Internal error' }, 500));
+```
+
+- **Helpers** (functions, static methods, class methods) are recognized when they receive the context `c`. If a helper is declared as returning a plain `Response`, its body is read instead.
+- **Generic interfaces and classes** (`ApiResponse<T>`, `Paginated<T>`, `c.json<ApiResponse<User>>(...)`, `satisfies`) are documented with `T` filled in. Class instances are documented the way `JSON.stringify` outputs them: getters, methods and `#private` fields are left out, and `toJSON()` is respected.
+- **Thrown errors**: the status is read from `new AppError(404, ...)`, from subclasses (`super(404, ...)`) or from fields (`status = 404`). Errors thrown inside services the handler calls are found up to three calls deep. The body is whatever the closest `app.onError` returns for that status. Without `onError`, only `HTTPException` is documented (as text), because Hono answers every other error with a plain 500.
+- A thrown error whose status is only known at runtime, or one thrown deeper than three calls, is not documented. Add it with `@response 404 {ErrorSchema}`.
+
+## Configuration Reference
+
+| Option | Default | Description |
+|---|---|---|
+| `info`, `servers`, `tags`, `externalDocs` | | Copied into the document |
+| `entry` | detected | File(s) that serve the app, e.g. `'src/index.ts'`. Imports are followed from here |
+| `include` | - | Globs to scan instead of following imports (file-based routing). Ignored when `entry` is set |
+| `exclude` | `[]` | Globs never scanned and not followed from the entry (e.g. a dev-only router) |
+| `tsconfig` | `./tsconfig.json` if present | Used to resolve path aliases and library types |
+| `outputDir` | `./docs` | Relative to the config file |
+| `formats` | `['json', 'yaml']` | Writes `openapi.json` and/or `swagger.yaml` |
+| `swaggerUi` | `true` | `false`, or `{ title, cdn, persistAuthorization, withCredentials, options }` |
+| `securitySchemes`, `security`, `securityMiddleware` | | See [Authentication](#5-authentication) |
+| `autoDetectAuth` | `true` | Detect Hono's bearer/jwt/jwk/basic auth middleware |
+| `documentUnauthorized` | `true` | Add `401` to protected operations |
+| `validators` | `[]` | Extra function names that behave like `zValidator(target, schema)` |
+| `inferResponses` | `true` | Infer `c.json()` response schemas from TypeScript types |
+| `validationErrorResponse` | zod-validator's error shape | Schema of the automatic `400`, or `false` |
+| `unresolvedThreshold` | `0` | Max % of unresolved routes for `validate --ci` / `generate --strict` |
+
+The config file can be `openapi.config.{ts,mts,cts,js,mjs,cjs,json}`. It may also export an (async) function returning the config. Use `--config <path>` to point at a different file.
+
+## Programmatic API
+
+```typescript
+import { generate } from '@mmtq/hono-swagger';
+
+const { document, diagnostics } = await generate({ write: false });
 ```
 
 ## CLI Reference
 
 `@mmtq/hono-swagger` comes with several handy CLI commands:
 
-- **`npx hono-swagger generate`**
-  Scans your codebase and outputs the OpenAPI spec according to your config.
+- **`npx hono-swagger generate [--strict] [--verbose]`**
+  Scans your codebase and writes the OpenAPI spec. It lists unresolved routes and warnings. `--strict` exits non-zero on warnings or when unresolved routes exceed `unresolvedThreshold`.
   
 - **`npx hono-swagger watch`**
   Runs in the background, watching your TypeScript files for changes and automatically regenerating the docs. Perfect for local development!
   
-- **`npx hono-swagger validate`**
-  Checks your generated OpenAPI spec against the official OpenAPI 3 schema to ensure it is perfectly valid.
+- **`npx hono-swagger validate [--ci]`**
+  Scans without writing files and reports unresolved routes, unsupported schemas, undefined security schemes, undeclared path parameters and broken `$ref`s. `--ci` exits non-zero when unresolved routes exceed `unresolvedThreshold`.
   
-- **`npx hono-swagger serve --port 8080`**
+- **`npx hono-swagger serve --port 8080 [--host 127.0.0.1]`**
   Spins up a lightweight static HTTP server specifically for hosting the generated Swagger UI (useful if you don't want to serve it directly through your Hono app).
   
 - **`npx hono-swagger clean`**
-  Deletes the generated `outputDir` to ensure a fresh build.
+  Deletes the generated `outputDir`. It refuses to delete a directory that contains the project.
+
+All commands accept `-c, --config <path>`.
