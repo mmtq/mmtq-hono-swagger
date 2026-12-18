@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import type { OpenAPIV3 } from 'openapi-types';
 import type { Project, SourceFile } from 'ts-morph';
@@ -78,6 +79,7 @@ export function buildFromProject(
     ...extraWarnings.map(message => ({ level: 'warning' as const, message })),
     ...(config.responseWrappers ? [{ level: 'info' as const, message: '`responseWrappers` is deprecated and ignored: schema factories such as paginated(Item) are resolved automatically.' }] : []),
     ...(scan.diagnostics ?? []),
+    ...specDiagnostics(config),
     ...scan.flagged.map(f => ({ level: 'warning' as const, message: f.reason, sourceFile: f.route.sourceFile, sourceLine: f.route.sourceLine })),
     ...lintDocument(document)
   ];
@@ -137,16 +139,59 @@ function withEntryNote(output: ScanOutput, setup: ProjectSetup, entryFiles?: Sou
   return output;
 }
 
+const RESERVED_OUTPUT_NAMES = new Set(['openapi.json', 'swagger.yaml', 'index.html']);
+
+/** `swaggerUi: false` / `{ enabled: false }`, or no documents at all (`apiDocs.enabled: false`), means no page. */
+function uiEnabled(config: LoadedConfig): boolean {
+  if (config.apiDocs.enabled === false) return false;
+  return typeof config.swaggerUi === 'object' ? config.swaggerUi.enabled !== false : Boolean(config.swaggerUi);
+}
+
+/** Local spec files listed in `swaggerUi.specs` (shown in the selector, copied next to the generated docs). */
+export function extraSpecFiles(config: LoadedConfig): { name: string; from: string; file: string }[] {
+  const specs = uiEnabled(config) && typeof config.swaggerUi === 'object' ? config.swaggerUi.specs ?? [] : [];
+  return specs
+    .filter(spec => spec.file)
+    .map(spec => ({ name: spec.name, from: path.resolve(config.rootDir, spec.file!), file: path.basename(spec.file!) }));
+}
+
+/** Problems with `swaggerUi.specs`: reported as warnings, they never stop the build. */
+function specDiagnostics(config: LoadedConfig): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  for (const spec of extraSpecFiles(config)) {
+    const shown = path.relative(process.cwd(), spec.from) || spec.from;
+    if (RESERVED_OUTPUT_NAMES.has(spec.file)) {
+      out.push({ level: 'warning', message: `swaggerUi.specs "${spec.name}": ${shown} would overwrite a generated file; rename it (not ${[...RESERVED_OUTPUT_NAMES].join(', ')}).` });
+    } else if (!fs.existsSync(spec.from)) {
+      out.push({ level: 'warning', message: `swaggerUi.specs "${spec.name}": ${shown} was not found, so it is missing from the selector. For better-auth, save it with \`hono-swagger auth-schema <url>\`.` });
+    }
+  }
+  return out;
+}
+
 /** Writes the configured output formats. Returns the written file paths. */
 export function writeOutputs(document: OpenAPIV3.Document, config: LoadedConfig): string[] {
   const outputDir = path.resolve(config.rootDir, config.outputDir);
   const written: string[] = [];
+  if (config.apiDocs.enabled === false) return written;
   if (config.formats.includes('json')) written.push(writeJson(document, outputDir));
   if (config.formats.includes('yaml')) written.push(writeYaml(document, outputDir));
-  if (config.swaggerUi) {
+  if (uiEnabled(config)) {
     const specUrl = config.formats.includes('json') ? 'openapi.json' : 'swagger.yaml';
-    const uiOptions = typeof config.swaggerUi === 'object' ? config.swaggerUi : {};
-    written.push(writeSwaggerUi(outputDir, specUrl, { title: config.info.title, ...uiOptions }));
+    const { specs, primaryName, enabled: _enabled, ...page } = typeof config.swaggerUi === 'object' ? config.swaggerUi : ({} as { specs?: undefined; primaryName?: undefined; enabled?: undefined });
+    for (const spec of extraSpecFiles(config)) {
+      const dest = path.join(outputDir, spec.file);
+      if (RESERVED_OUTPUT_NAMES.has(spec.file) || !fs.existsSync(spec.from) || path.resolve(spec.from) === path.resolve(dest)) continue;
+      fs.mkdirSync(outputDir, { recursive: true });
+      fs.copyFileSync(spec.from, dest);
+      written.push(dest);
+    }
+    // A definition selector: yours first, then the extra specs
+    const mine = primaryName ?? config.info.title;
+    const urls = specs?.length
+      ? [{ name: mine, url: specUrl }, ...specs.map(s => ({ name: s.name, url: s.url ?? path.basename(s.file!) }))]
+      : undefined;
+    written.push(writeSwaggerUi(outputDir, specUrl, { title: config.info.title, ...page, urls, primaryName: urls ? mine : undefined }));
   }
   return written;
 }

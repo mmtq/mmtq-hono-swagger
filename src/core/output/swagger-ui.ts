@@ -9,6 +9,10 @@ export interface SwaggerUiPageOptions {
   persistAuthorization?: boolean;
   withCredentials?: boolean;
   options?: Record<string, unknown>;
+  /** Definition selector entries (yours first). When set, Swagger UI shows a dropdown instead of a single spec. */
+  urls?: { name: string; url: string }[];
+  /** Entry of `urls` selected on load. */
+  primaryName?: string;
 }
 
 export const DEFAULT_SWAGGER_UI_CDN = 'https://unpkg.com/swagger-ui-dist@5.17.14';
@@ -24,8 +28,11 @@ function escapeHtml(text: string): string {
 
 export function renderSwaggerUiHtml(specUrl: string, options: SwaggerUiPageOptions = {}): string {
   const cdn = (options.cdn ?? DEFAULT_SWAGGER_UI_CDN).replace(/\/+$/, '');
+  const selector = Boolean(options.urls?.length);
   const config = {
-    url: specUrl,
+    ...(selector
+      ? { urls: options.urls, 'urls.primaryName': options.primaryName ?? options.urls![0].name }
+      : { url: specUrl }),
     dom_id: '#swagger-ui',
     deepLinking: true,
     persistAuthorization: options.persistAuthorization ?? false,
@@ -44,10 +51,11 @@ export function renderSwaggerUiHtml(specUrl: string, options: SwaggerUiPageOptio
 </head>
 <body>
 <div id="swagger-ui"></div>
-<script src="${escapeHtml(cdn)}/swagger-ui-bundle.js" crossorigin></script>
+<script src="${escapeHtml(cdn)}/swagger-ui-bundle.js" crossorigin></script>${selector ? `
+<script src="${escapeHtml(cdn)}/swagger-ui-standalone-preset.js" crossorigin></script>` : ''}
 <script>
   window.onload = function () {
-    window.ui = SwaggerUIBundle(${toScriptJson(config)});
+    window.ui = SwaggerUIBundle(${selector ? `Object.assign(${toScriptJson(config)}, { presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset], layout: 'StandaloneLayout' })` : toScriptJson(config)});
   };
 </script>
 </body>

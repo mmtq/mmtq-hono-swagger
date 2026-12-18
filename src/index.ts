@@ -1,5 +1,5 @@
 export { defineConfig, ConfigSchema } from './config/schema';
-export type { Config, UserConfig, SwaggerUiConfig } from './config/schema';
+export type { Config, UserConfig, SwaggerUiConfig, ExtraSpec } from './config/schema';
 export { loadConfig, resolveConfig, ConfigError, CONFIG_FILE_NAMES } from './config/loader';
 export type { LoadedConfig } from './config/loader';
 export { generate, scanWithConfig, scanSetup, setupProject, buildFromProject, writeOutputs } from './core/pipeline';
@@ -10,6 +10,7 @@ export { extractRoutes, toOpenApiPaths, mergePath } from './adapters/hono/route-
 export type { ExtractOptions } from './adapters/hono/route-extractor';
 export { assembleOpenAPI, lintDocument, generateOperationId, DEFAULT_VALIDATION_ERROR_SCHEMA } from './core/openapi-assembler';
 export type { AssembleConfig } from './core/openapi-assembler';
+export { fetchOpenApiSchema } from './core/fetch-schema';
 export { securityPresets, SecurityResolver, normalizeSecurityMapping } from './core/security';
 export type { SecurityMapping, SecurityScheme, HttpSecurityScheme, ApiKeySecurityScheme, OAuth2SecurityScheme, OpenIdConnectSecurityScheme } from './core/security';
 export { extractZodSchema, SchemaRegistry } from './core/zod-extractor';

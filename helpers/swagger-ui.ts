@@ -1,8 +1,16 @@
 import type { Context } from 'hono';
+import { docsEnabled, noteDisabledByDefault } from './docs-switch.js';
 
 export interface SwaggerUIOptions {
-  /** URL of the OpenAPI document, e.g. '/docs/openapi.json' */
-  url: string;
+  /** URL of the OpenAPI document, e.g. '/docs/openapi.json'. Optional when `urls` is given. */
+  url?: string;
+  /**
+   * Show a definition selector, e.g. your API next to better-auth's:
+   * `[{ name: 'API', url: '/docs/openapi.json' }, { name: 'Better Auth', url: '/api/auth/open-api/generate-schema' }]`
+   */
+  urls?: { name: string; url: string }[];
+  /** Entry of `urls` selected on load (default: the first). */
+  primaryName?: string;
   /** Page title */
   title?: string;
   /** Base URL of swagger-ui-dist. Self-host it if you use a strict Content-Security-Policy. */
@@ -17,6 +25,11 @@ export interface SwaggerUIOptions {
   withCredentials?: boolean;
   /** Extra SwaggerUIBundle options (must be JSON-serializable). */
   config?: Record<string, unknown>;
+  /**
+   * Serve the page. Default: `false` when `NODE_ENV` is `production`, otherwise `true`.
+   * When off, the route answers like one that does not exist (your `app.notFound` handler runs).
+   */
+  enabled?: boolean;
 }
 
 const DEFAULT_CDN = 'https://unpkg.com/swagger-ui-dist@5.17.14';
@@ -37,8 +50,12 @@ function escapeHtml(text: string): string {
 export function renderSwaggerUI(options: SwaggerUIOptions): string {
   const cdn = escapeHtml((options.cdn ?? DEFAULT_CDN).replace(/\/+$/, ''));
   const title = escapeHtml(options.title ?? 'API Reference');
+  if (!options.url && !options.urls?.length) throw new Error('swaggerUI: pass `url` or `urls`.');
+  const selector = Boolean(options.urls?.length);
   const config = {
-    url: options.url,
+    ...(selector
+      ? { urls: options.urls, 'urls.primaryName': options.primaryName ?? options.urls![0].name }
+      : { url: options.url }),
     dom_id: '#swagger-ui',
     deepLinking: true,
     persistAuthorization: options.persistAuthorization ?? false,
@@ -56,10 +73,11 @@ export function renderSwaggerUI(options: SwaggerUIOptions): string {
 </head>
 <body>
 <div id="swagger-ui"></div>
-<script src="${cdn}/swagger-ui-bundle.js" crossorigin></script>
+<script src="${cdn}/swagger-ui-bundle.js" crossorigin></script>${selector ? `
+<script src="${cdn}/swagger-ui-standalone-preset.js" crossorigin></script>` : ''}
 <script>
   window.onload = function () {
-    window.ui = SwaggerUIBundle(${toScriptJson(config)});
+    window.ui = SwaggerUIBundle(${selector ? `Object.assign(${toScriptJson(config)}, { presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset], layout: 'StandaloneLayout' })` : toScriptJson(config)});
   };
 </script>
 </body>
@@ -74,5 +92,6 @@ export function renderSwaggerUI(options: SwaggerUIOptions): string {
  */
 export const swaggerUI = (options: SwaggerUIOptions) => {
   const html = renderSwaggerUI(options);
-  return (c: Context) => c.html(html);
+  noteDisabledByDefault('Swagger UI', options.enabled);
+  return (c: Context) => (docsEnabled(options.enabled) ? c.html(html) : c.notFound());
 };

@@ -7,6 +7,7 @@ import { watchAction } from './commands/watch';
 import { validateAction } from './commands/validate';
 import { serveAction } from './commands/serve';
 import { cleanAction } from './commands/clean';
+import { authSchemaAction } from './commands/authSchema';
 
 function readVersion(): string {
   try {
@@ -54,6 +55,14 @@ program.command('serve')
 program.command('clean')
   .description('Remove the output directory')
   .action(withGlobals(cleanAction));
+
+program.command('auth-schema <url>')
+  .alias('fetch-schema')
+  .description("Save an OpenAPI document from a running server (e.g. better-auth's /api/auth/open-api/generate-schema) so it can be listed in `swaggerUi.specs`")
+  .option('-o, --out <file>', 'File to write', 'auth.openapi.json')
+  .option('-H, --header <header...>', 'Request header, e.g. "Cookie: better-auth.session_token=..." (repeatable)')
+  .option('--timeout <ms>', 'Give up after this many milliseconds', '10000')
+  .action((url: string, options: object) => authSchemaAction(url, { ...program.opts(), ...options }));
 
 program.parseAsync(process.argv).catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);

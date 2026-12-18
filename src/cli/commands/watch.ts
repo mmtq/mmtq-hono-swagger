@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as chokidar from 'chokidar';
 import { loadConfig } from '../../config/loader';
 import { scanSetup, setupProject, writeOutputs } from '../../core/pipeline';
+import { extraSpecFiles } from '../../core/pipeline';
 import { printDiagnostics, printUnresolved } from '../report';
 import type { GlobalOptions } from '../report';
 
@@ -48,6 +49,10 @@ export async function watchAction(options: GlobalOptions & { verbose?: boolean }
     persistent: true
   });
 
+  // Extra spec files shown in the selector (e.g. auth.openapi.json) are not source files, but changing one must regenerate
+  const specFiles = new Set(extraSpecFiles(config).map(f => f.from));
+  if (specFiles.size) watcher.add([...specFiles]);
+
   let timer: NodeJS.Timeout | undefined;
   const schedule = () => {
     if (timer) clearTimeout(timer);
@@ -56,6 +61,11 @@ export async function watchAction(options: GlobalOptions & { verbose?: boolean }
 
   watcher.on('all', (event, relPath) => {
     const filePath = path.resolve(config.rootDir, relPath);
+    if (specFiles.has(filePath)) {
+      console.log(`${event}: ${path.relative(config.rootDir, filePath)}`);
+      schedule();
+      return;
+    }
     try {
       const sf = project.getSourceFile(filePath);
       if (event === 'unlink') {

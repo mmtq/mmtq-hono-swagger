@@ -1,6 +1,6 @@
 {
   "name": "@mmtq/hono-swagger",
-  "version": "1.0.0-rc.2",
+  "version": "1.0.0-rc.3",
   "description": "Build-time OpenAPI generator for Hono + Zod",
   "repository": {
     "type": "git",

@@ -21,7 +21,9 @@ export async function generateAction(options: GenerateCommandOptions = {}) {
   printDiagnostics(diagnostics, options.verbose);
 
   const files = writeOutputs(document, config);
-  console.log(`\nWrote:\n${files.map(f => `  ${path.relative(process.cwd(), f) || f}`).join('\n')}`);
+  console.log(files.length
+    ? `\nWrote:\n${files.map(f => `  ${path.relative(process.cwd(), f) || f}`).join('\n')}`
+    : '\nNo files written: `apiDocs.enabled` is false in the config.');
 
   if (options.strict) {
     const percent = unresolvedPercent(scan);

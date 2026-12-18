@@ -13,7 +13,25 @@ const SecurityRequirementSchema = z.record(z.string(), z.array(z.string()));
 
 const SecurityMappingSchema = z.union([z.string(), z.array(z.string()), z.array(SecurityRequirementSchema)]);
 
+const ExtraSpecSchema = z.object({
+  /** Name shown in the Swagger UI definition selector. */
+  name: z.string().min(1),
+  /** URL of an OpenAPI document (absolute, or relative to the page), e.g. `/api/auth/open-api/generate-schema`. */
+  url: z.string().min(1).optional(),
+  /** A local OpenAPI document (relative to the config file), copied next to the generated docs. */
+  file: z.string().min(1).optional()
+}).refine(spec => Boolean(spec.url) !== Boolean(spec.file), { message: 'set exactly one of `url` or `file`' });
+
 const SwaggerUiSchema = z.object({
+  /** Write the Swagger UI page (`index.html`). Default true. Same as `swaggerUi: false` when false. */
+  enabled: z.boolean().optional(),
+  /**
+   * Other OpenAPI documents to offer in the definition selector next to yours, e.g. better-auth's endpoints:
+   * `[{ name: 'Better Auth', file: 'auth.openapi.json' }]`.
+   */
+  specs: z.array(ExtraSpecSchema).optional(),
+  /** Name of your own API in the selector. Defaults to info.title */
+  primaryName: z.string().optional(),
   /** Page title. Defaults to info.title */
   title: z.string().optional(),
   /** Base URL of swagger-ui-dist (self-host it for strict CSP / offline use). */
@@ -88,12 +106,19 @@ export const ConfigSchema = z.object({
   /** @deprecated Has no effect; schema factories like `paginated(Item)` are now resolved automatically. */
   responseWrappers: z.record(z.string(), z.string()).optional(),
   unresolvedThreshold: z.number().min(0).max(100).default(0),
-  swaggerUi: z.union([z.boolean(), SwaggerUiSchema]).default(true)
+  swaggerUi: z.union([z.boolean(), SwaggerUiSchema]).default(true),
+  /**
+   * Write the OpenAPI documents (`openapi.json`, `swagger.yaml`). Default true. With `enabled: false` nothing is
+   * written (the UI page is skipped too, it would have no document to show). The build-time counterpart of the
+   * runtime `enabled` option of the `apiDocs()` and `swaggerUI()` helpers.
+   */
+  apiDocs: z.object({ enabled: z.boolean().default(true) }).default({})
 });
 
 export type Config = z.output<typeof ConfigSchema>;
 export type UserConfig = z.input<typeof ConfigSchema>;
 export type SwaggerUiConfig = z.output<typeof SwaggerUiSchema>;
+export type ExtraSpec = z.output<typeof ExtraSpecSchema>;
 
 /** Identity helper that gives type checking and autocompletion in openapi.config.ts */
 export function defineConfig(config: UserConfig): UserConfig {

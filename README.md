@@ -126,22 +126,45 @@ With nested routers, the closest router with `@tags` wins.
 
 ### 3. Serve the Swagger UI
 
-You can serve the generated Swagger UI directly from your Hono application using the included zero-dependency `swaggerUI` middleware:
+You can serve the generated docs directly from your Hono application with the included helpers (no extra dependencies):
 
 ```typescript
-import { swaggerUI } from '@mmtq/hono-swagger/helpers';
-import * as fs from 'fs/promises';
+import { apiDocs, swaggerUI } from '@mmtq/hono-swagger/helpers';
 
-// 1. Serve the generated OpenAPI JSON
-app.get('/docs/openapi.json', async (c) => {
-  const spec = await fs.readFile('./docs/openapi.json', 'utf-8');
-  return c.json(JSON.parse(spec));
-});
+// 1. The OpenAPI document
+/** @openapi-ignore */
+app.get('/docs/openapi.json', apiDocs({ file: './docs/openapi.json' }));
 
-// 2. Serve the Swagger UI!
+// 2. The Swagger UI page
 /** @openapi-ignore */
 app.get('/docs', swaggerUI({ url: '/docs/openapi.json' }));
 ```
+
+On Cloudflare Workers and other runtimes without a file system, pass the document instead: `apiDocs({ spec: openapi })` (`import openapi from './docs/openapi.json'`).
+
+#### Keeping the docs out of production
+
+Like Spring Boot's `springdoc.swagger-ui.enabled` and `springdoc.api-docs.enabled`, there are two switches: one for the page, one for the OpenAPI document (which is the full list of your routes, so hide both).
+
+```typescript
+app.get('/docs/openapi.json', apiDocs({ file: './docs/openapi.json', enabled: false }));
+app.get('/docs', swaggerUI({ url: '/docs/openapi.json', enabled: false }));
+```
+
+- **`enabled` is optional and defaults to off when `NODE_ENV=production`**, on otherwise. An explicit `true` or `false` always wins, so a public API can opt in (`enabled: true`) and a staging server can opt in with its own flag, for example `enabled: process.env.EXPOSE_DOCS === 'true'`.
+- A disabled route answers exactly like a route that does not exist: `404`, and your `app.notFound` handler runs. The file is never read. One `[hono-swagger] ... is disabled because NODE_ENV=production` line is logged at startup when the default switched it off.
+- The decision is made at runtime, when the server starts, so the same build output is safe to deploy anywhere.
+
+**At build time** the config has matching switches for what `generate` writes (both default to `true`, because `NODE_ENV` is often not set during a build):
+
+```typescript
+export default defineConfig({
+  swaggerUi: { enabled: false },   // or `swaggerUi: false`: no index.html
+  apiDocs: { enabled: false },     // no openapi.json / swagger.yaml (and no page: it would have nothing to show)
+});
+```
+
+Use these to keep the files out of a production image entirely. Then do not import or serve them (`apiDocs({ file })` would answer 404 anyway). Files left over from an earlier run are not removed; run `hono-swagger clean` first.
 
 ### 4. Generate the Docs!
 
@@ -205,6 +228,8 @@ app.on(['GET', 'POST'], '/api/auth/*', (c) => auth.handler(c.req.raw)); // add @
 app.use('/api/*', requireAuth);   // mapped via securityMiddleware: { requireAuth: 'Session' }
 ```
 
+better-auth's own endpoints (sign-in, sign-up, session, ...) are not Hono routes. To show them, add the schema its `openAPI()` plugin produces as a second definition in Swagger UI: see [better-auth's endpoints next to yours](#8-better-auths-endpoints-next-to-yours-spec-selector).
+
 **Trying authenticated requests in Swagger UI**
 - Bearer tokens and API keys: click *Authorize* and paste the value. Set `persistAuthorization: true` to keep them across reloads (they are stored in `localStorage`).
 - Cookies (better-auth, other sessions): browsers do not allow Swagger UI to set the `Cookie` header itself. Serve the docs from the same origin as the API and sign in through your app first; the browser then sends the cookie automatically. If the docs are on a different origin, pass `withCredentials: true` and enable CORS with `credentials: true` and an explicit `origin` on the API.
@@ -258,6 +283,50 @@ app.onError((err, c) => err instanceof AppError
 - **Thrown errors**: the status is read from `new AppError(404, ...)`, from subclasses (`super(404, ...)`) or from fields (`status = 404`). Errors thrown inside services the handler calls are found up to three calls deep. The body is whatever the closest `app.onError` returns for that status. Without `onError`, only `HTTPException` is documented (as text), because Hono answers every other error with a plain 500.
 - A thrown error whose status is only known at runtime, or one thrown deeper than three calls, is not documented. Add it with `@response 404 {ErrorSchema}`.
 
+### 8. better-auth's endpoints next to yours (spec selector)
+
+better-auth's own routes (`/api/auth/sign-in/email`, ...) are not Hono routes, and they would only add noise to your API's docs. Swagger UI can show them as a second definition instead, picked from a dropdown at the top of the page. Your spec stays clean.
+
+**1. Enable the plugin** in your better-auth setup: `plugins: [openAPI()]` (from `better-auth/plugins`).
+
+**2a. Offline (static docs):** save its schema once, with your dev server running (and again when you add or remove an auth plugin), and commit the file:
+
+```bash
+npx hono-swagger auth-schema http://localhost:3000/api/auth/open-api/generate-schema
+# -> auth.openapi.json
+```
+
+```typescript
+export default defineConfig({
+  entry: 'src/index.ts',
+  swaggerUi: {
+    primaryName: 'Application API',                              // default: info.title
+    specs: [{ name: 'Better Auth', file: 'auth.openapi.json' }], // copied next to openapi.json
+  },
+});
+```
+
+`generate` and `watch` stay offline: the build never needs a running server, a database or your auth module, so CI and deploys work. Keep the file outside `outputDir` (`clean` deletes that folder). A missing file is a warning, not a crash.
+
+**2b. Live:** point at the endpoint instead. It works when the docs are served by your app (same origin):
+
+```typescript
+swaggerUi: { specs: [{ name: 'Better Auth', url: '/api/auth/open-api/generate-schema' }] }
+```
+
+**Serving the docs from your own app**: the `swaggerUI()` helper takes the same selector:
+
+```typescript
+app.get('/docs', swaggerUI({
+  urls: [
+    { name: 'Application API', url: '/docs/openapi.json' },
+    { name: 'Better Auth', url: '/api/auth/open-api/generate-schema' },
+  ],
+}));
+```
+
+`auth-schema` also accepts `--header "Cookie: ..."` for protected schema endpoints and `--out <file>`, and works for any other OpenAPI document you want in the selector.
+
 ## Configuration Reference
 
 | Option | Default | Description |
@@ -269,8 +338,9 @@ app.onError((err, c) => err instanceof AppError
 | `tsconfig` | `./tsconfig.json` if present | Used to resolve path aliases and library types |
 | `outputDir` | `./docs` | Relative to the config file |
 | `formats` | `['json', 'yaml']` | Writes `openapi.json` and/or `swagger.yaml` |
-| `swaggerUi` | `true` | `false`, or `{ title, cdn, persistAuthorization, withCredentials, options }` |
+| `swaggerUi` | `true` | `false`, or `{ enabled, title, cdn, persistAuthorization, withCredentials, specs, primaryName, options }`. `specs` adds a definition selector, see [section 8](#8-better-auths-endpoints-next-to-yours-spec-selector) |
 | `securitySchemes`, `security`, `securityMiddleware` | | See [Authentication](#5-authentication) |
+| `apiDocs` | `{ enabled: true }` | `{ enabled: false }` writes no documents and no UI page. See [Keeping the docs out of production](#keeping-the-docs-out-of-production) |
 | `autoDetectAuth` | `true` | Detect Hono's bearer/jwt/jwk/basic auth middleware |
 | `documentUnauthorized` | `true` | Add `401` to protected operations |
 | `validators` | `[]` | Extra function names that behave like `zValidator(target, schema)` |
@@ -304,6 +374,9 @@ const { document, diagnostics } = await generate({ write: false });
 - **`npx hono-swagger serve --port 8080 [--host 127.0.0.1]`**
   Spins up a lightweight static HTTP server specifically for hosting the generated Swagger UI (useful if you don't want to serve it directly through your Hono app).
   
+- **`npx hono-swagger auth-schema <url> [--out auth.openapi.json] [--header "Name: value"]`**
+  Downloads an OpenAPI document from a running server (better-auth: `/api/auth/open-api/generate-schema`) so it can be listed in `swaggerUi.specs`. Alias: `fetch-schema`.
+
 - **`npx hono-swagger clean`**
   Deletes the generated `outputDir`. It refuses to delete a directory that contains the project.
 
