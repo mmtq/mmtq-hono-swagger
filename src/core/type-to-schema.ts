@@ -166,5 +166,3 @@ export function literalValuesOfType(type: Type): Array<string | number> | undefi
   }
   return values.length ? values : undefined;
 }
-
-export { ts };

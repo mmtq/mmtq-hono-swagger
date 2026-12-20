@@ -1,4 +1,4 @@
-import { NULL_SCHEMA, isNullSchema, makeNullable, unionOf } from './nullable';
+import { NULL_SCHEMA, makeNullable, unionOf } from './nullable';
 import { Node, SyntaxKind } from 'ts-morph';
 import type { CallExpression, Type, TypeChecker } from 'ts-morph';
 import { typeToSchema } from './type-to-schema';

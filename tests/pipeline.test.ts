@@ -64,6 +64,14 @@ describe('outputs', () => {
     expect(helperHtml).not.toContain("'</script>");
     expect(helperHtml).toContain('"withCredentials":true');
   });
+
+  it('adds a "Copy JSON" button per operation to both Swagger UI pages, as valid script', () => {
+    for (const html of [renderSwaggerUiHtml('openapi.json'), renderSwaggerUI({ url: '/openapi.json' }), renderSwaggerUI({ urls: [{ name: 'A', url: '/a.json' }] })]) {
+      expect(html).toContain('hs-copy-json');
+      const script = html.match(/<script>([\s\S]*?)<\/script>/)![1];
+      expect(() => new Function(script)).not.toThrow();
+    }
+  });
 });
 
 describe('cli safety', () => {

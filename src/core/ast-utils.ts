@@ -1,4 +1,4 @@
-import { Node, SyntaxKind, VariableDeclarationKind, ts } from 'ts-morph';
+import { Node, SyntaxKind, VariableDeclarationKind } from 'ts-morph';
 import type { Symbol as MorphSymbol } from 'ts-morph';
 
 /**
@@ -385,5 +385,3 @@ export function describeLocation(node: Node): { sourceFile: string; sourceLine: 
 export function isFunctionLike(node: Node): boolean {
   return Node.isArrowFunction(node) || Node.isFunctionExpression(node) || Node.isFunctionDeclaration(node) || Node.isMethodDeclaration(node);
 }
-
-export { ts };

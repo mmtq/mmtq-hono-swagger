@@ -1,6 +1,6 @@
 {
   "name": "hono-swagger",
-  "version": "1.0.0-rc.4",
+  "version": "1.0.0",
   "description": "Generate OpenAPI and Swagger UI for Hono at build time, straight from your Zod schemas and routes. No runtime cost, no route rewrites.",
   "repository": {
     "type": "git",

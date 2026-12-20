@@ -844,17 +844,6 @@ export function toOpenApiPaths(honoPath: string): OpenApiPathVariant[] {
   return variants.map(v => ({ ...v, path: v.path === '' ? '/' : v.path }));
 }
 
-// Kept for backwards compatibility
-export function normalizePath(p: string): string {
-  const variants = toOpenApiPaths(p);
-  return variants[variants.length - 1].path;
-}
-
-export function extractPathParams(p: string): string[] {
-  const variants = toOpenApiPaths(p);
-  return variants[variants.length - 1].params;
-}
-
 const DOCS_HANDLERS = new Set(['apiDocs', 'swaggerUI']);
 
 /** `app.get('/docs', swaggerUI(...))` / `app.get('/docs/openapi.json', apiDocs(...))`: no `@openapi-ignore` needed. */

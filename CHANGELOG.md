@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.0
+
+First stable release. Route, schema and spec generation are unchanged since rc.4.
+
+### Added
+- Swagger UI: every operation has a **Copy JSON** button that copies that route's OpenAPI JSON (`{ "<path>": { "<method>": ... } }`, `$ref`s resolved). Works in both the generated `index.html` and the `swaggerUI()` helper.
+
+### Removed
+- `apiResponse` and `paginatedApiResponse` from `hono-swagger/helpers` (both were deprecated). Build response envelopes with Zod schema factories instead, e.g. `const ApiResponse = <T extends z.ZodTypeAny>(data: T) => z.object({ status: z.literal('ok'), data })`.
+
+### Internal
+- Removed unused code: the `normalizePath` and `extractPathParams` compatibility functions, the stray `ts` re-exports, an unused import, and the leftover `typed-extractor` module.
+
 ## 1.0.0-rc.4
 
 - Response helpers that take the status as an argument or in an options object (`ApiResponse(c, { code: 404, ... })`, `fail(c, msg, 404)`) document the status the call passes, not every status the helper accepts.

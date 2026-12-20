@@ -36,18 +36,3 @@ export function typed<S extends SchemaLike, U extends StatusCode = 200>(
   void schema;
   return c.json(data as any, (status ?? 200) as any) as any;
 }
-
-/** @deprecated Build response envelopes with Zod schema factories instead, e.g. `const ApiResponse = <T extends z.ZodTypeAny>(data: T) => z.object({ status: z.literal('ok'), data })`. */
-export const apiResponse = <T>(data: T) => ({ status: 'ok' as const, message: 'Success', data });
-
-/** @deprecated See `apiResponse`. */
-export const paginatedApiResponse = <T>(data: T[]) => ({
-  status: 'ok' as const,
-  data,
-  pagination: {
-    page: 1,
-    limit: 10,
-    total: data.length,
-    totalPages: 1
-  }
-});
