@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.0
+
+The generated document changes for apps that use the patterns below: more parameters and request bodies, and more exact response schemas. Clients generated from it may change too.
+
+### Added
+- Query, path and header inputs that a handler or a helper reads from the context and checks with Zod (`schema.safeParse(c.req.query('campusId'))`) are documented.
+- Form bodies read with `c.req.formData()` or `c.req.parseBody()` are documented, also through helpers: files, and the fields parsed with a schema.
+- `@body` and `@file` JSDoc tags state a request body the generator cannot see.
+- `.meta({ id: 'SessionType' })` sets the component name of a schema.
+
+### Fixed
+- Fields from a function are no longer dropped: `z.object({ ...listQueryFields(keys) })`, `z.object(fields)`, `.extend(fields())`, and shapes passed to a schema factory. Factory arguments are used in `z.enum(keys)`, `z.literal(x)`, `.min(x)`, `.max(x)` and `.default(x)`.
+- Bodies sent through a response helper keep their original types: `Date` is `date-time`, and `unknown` is an empty schema instead of a deeply nested one.
+- A property typed as any HTTP status (`code: ContentfulStatusCode`) is an `integer` instead of a list of every status.
+- `c.body()` and `c.text()` document the `Content-Type` they are sent with. In a helper, `c.body()` had no content at all.
+- Two validators for the same target on one route are both documented; only the last one was.
+
+### Internal
+- CI also runs the tests with Hono 5.
+
 ## 1.0.0
 
 First stable release. Route, schema and spec generation are unchanged since rc.4.

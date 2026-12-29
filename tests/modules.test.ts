@@ -127,3 +127,28 @@ describe('modules registered in loops', () => {
     );
   });
 });
+
+describe('items the 1.0.0 field report left untested', () => {
+  const { doc, lint } = scan({
+    'app.ts': `${HEADER}
+      const shared = new Hono();
+      shared.get('/items', zValidator('query', z.object({ active: z.stringbool().optional() })), (c) => c.json({ ok: true }));
+      const app = new Hono();
+      app.route('/v1', shared);
+      app.route('/v2', shared);`,
+  }, { assemble: { security: [{ Bearer: [] }], securitySchemes: { Bearer: { type: 'http', scheme: 'bearer' } } } });
+
+  it('documents a router mounted at two paths twice, with unique operation ids', () => {
+    expect(Object.keys(doc.paths)).toEqual(['/v1/items', '/v2/items']);
+    expect(doc.paths['/v1/items']!.get!.operationId).not.toBe(doc.paths['/v2/items']!.get!.operationId);
+  });
+
+  it('documents z.stringbool() as a boolean and applies the global security', () => {
+    const get = doc.paths['/v1/items']!.get as any;
+    expect(get.parameters).toEqual([{ name: 'active', in: 'query', required: false, schema: { type: 'boolean' } }]);
+    expect(doc.security).toEqual([{ Bearer: [] }]);
+    expect(get.security).toBeUndefined();
+    expect(get.responses['401']).toBeDefined();
+    expect(lint).toEqual([]);
+  });
+});

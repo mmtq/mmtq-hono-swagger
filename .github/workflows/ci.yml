@@ -22,3 +22,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  hono-5:
+    name: hono 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm install --no-save --no-audit --no-fund hono@5
+      - run: npm run typecheck
+      - run: npm test

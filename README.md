@@ -94,8 +94,9 @@ Plain `c.json(data, status)` responses are documented too: their body schema is 
 - Hono path syntax: `/:id`, `/:id{[0-9]+}` (becomes a `pattern`), optional `/:id?` (documented as two paths)
 - Handlers defined inline, as named functions, imported controllers, `factory.createHandlers(...)` and `createMiddleware(...)`
 - `zValidator` targets `json`, `form` (multipart / urlencoded, `z.instanceof(File)` becomes binary), `query`, `param`, `header` and `cookie`, including aliased imports, validators stored in variables, and your own wrapper functions (list extra names in `validators` if they are not found automatically)
+- Inputs read from the context and checked with Zod, `schema.parse(c.req.query('page'))`, and form uploads, in the handler or in helpers that receive `c` (see [Requests without a validator](#requests-without-a-validator))
 - Responses from `typed()`, `c.json`, `c.text`, `c.html`, `c.body`, `c.redirect`, `c.notFound` and `throw new HTTPException(status)`
-- Schemas imported from other files, re-exports, tsconfig path aliases (`@/schemas`), schema factories such as `paginated(UserSchema)`, recursive `z.lazy` schemas, and both Zod 3 and Zod 4 APIs
+- Schemas imported from other files, re-exports, tsconfig path aliases (`@/schemas`), schema factories such as `paginated(UserSchema)`, functions that return fields (`z.object({ ...listQueryFields(['date']) })`), recursive `z.lazy` schemas, and both Zod 3 and Zod 4 APIs
 
 Anything that cannot be resolved statically (for example a computed path) is reported by `generate` and `validate` instead of being guessed.
 
@@ -107,6 +108,8 @@ Anything that cannot be resolved statically (for example a computed path) is rep
 - `@security <scheme>`: see [Authentication](#5-authentication)
 - `@public`: no authentication, overriding global or middleware security
 - `@response <status> [{SchemaName}] [description]`, e.g. `@response 404 {ErrorSchema} User not found`
+- `@body [content type] [{SchemaName}] [description]`: the request body, `application/json` unless you say otherwise. Replaces what was detected
+- `@file <field name> [description]`: a file in a `multipart/form-data` body; `@file [name]` for an optional one. Can be repeated, with or without `@body`
 - `@deprecated`
 - `@openapi-ignore`: hides the route from the generated documentation
 - `@openapi-override <json>`: deep-merged into the generated operation
@@ -308,6 +311,8 @@ app.get('/products/:id', async (c) => typed(c, Product, await getProduct(c.req.p
 
 With `c.json`, the body schema is written out inline wherever it is used. With `typed()` it appears once as `Product` and every route points to it, and TypeScript checks the data against the schema. At runtime `typed()` is exactly `c.json(data, status)`: it does not validate anything. Use it when you want a reusable name, or when a Zod schema already describes the response.
 
+Schemas are named after their variable. To pick another name, use Zod's own `id`: `const type = z.enum(['a', 'b']).meta({ id: 'SessionType' })`.
+
 **4. Add a `@response` comment when the generator cannot see it.**
 
 ```ts
@@ -323,23 +328,47 @@ The generator cannot know about a status that is only computed while the server 
 
 If the generator cannot work out a type (for example the data is typed `any`), nothing breaks: that response is still listed with its status, with an empty body schema that means "any JSON".
 
-**Requests work differently.** A request is described by `zValidator`, because the generator reads that call:
+**Requests** are described by `zValidator`, because the generator reads that call:
 
 ```ts
-// Not seen: the check happens inside the handler
-app.get('/products/:id', async (c) => {
-  const id = z.string().uuid().parse(c.req.param('id'));
-  ...
-});
-
-// Seen: the docs get the uuid format, and a 400 is added automatically
+// The docs get the uuid format, and a 400 is added automatically
 app.get('/products/:id', zValidator('param', z.object({ id: z.string().uuid() })), async (c) => {
   const { id } = c.req.valid('param');
   ...
 });
 ```
 
-Use `zValidator('json' | 'query' | 'param' | 'header' | 'form' | 'cookie', Schema)` for anything you want in the docs.
+Prefer `zValidator('json' | 'query' | 'param' | 'header' | 'form' | 'cookie', Schema)` for anything you want in the docs.
+
+##### Requests without a validator
+
+Inputs that your own code reads are documented too, as long as a Zod schema checks them. This works in the handler and in helpers that receive `c`, up to three calls deep:
+
+```ts
+export const parseCampusId = (c: Context) => {
+  const result = z.coerce.number().int().positive().safeParse(c.req.query('campusId'));
+  if (!result.success) throw new AppError(400, 'Invalid campusId');
+  return result.data;
+};
+
+app.get('/days', (c) => c.json(listDays(parseCampusId(c))));   // required query parameter campusId
+```
+
+- `c.req.query('x')`, `c.req.param('x')` and `c.req.header('x')` are read, with `parse` or `safeParse`. With `safeParse` the input is required only when a failed result throws or returns an error response.
+- Form bodies read with `c.req.formData()` or `c.req.parseBody()`: entries used as a `File` become file fields, and `schema.parse(fields)` adds the other fields.
+- Not documented: a value read without a schema (`c.req.query('x')` alone), and `schema.parse(await c.req.json())`. Use `zValidator`, or `@body`.
+- No 400 is added for these, because your own code decides what a failure answers. An error it throws is documented like any other.
+
+When an upload is too indirect to follow, state it:
+
+```ts
+/**
+ * Import days
+ * @body multipart/form-data {ImportOptions}
+ * @file file The CSV to import
+ */
+app.post('/days/import', importDays);
+```
 
 Organized response code is documented without extra annotations:
 
@@ -365,6 +394,7 @@ app.onError((err, c) => err instanceof AppError
 - **Status set with `c.status(201)`** before `c.json(...)` is used when it is in the same block as the response and no status is passed to `c.json`. It is read only where `c.json`, `c.text`, `c.html` or `c.body` is called in that same function. For a helper such as `ok(c, data)`, pass the status to the helper instead (`ok(c, data, 201)`): the status the call passes is the one documented.
 - **Middleware responses** (a 403 from a role check, a 429 from a rate limiter) are documented for middleware passed on the route by name (`app.get('/x', requireAdmin, handler)`). For middleware created by a call (`requireRole('admin')`) or applied with `app.use(...)`, add `@response 403 {...}` to the routes it protects.
 - **Validator hooks**: for `zValidator('json', Schema, (result, c) => { if (!result.success) return c.json({...}, 422) })` the hook's responses replace the generic 400.
+- **Other content types**: the `Content-Type` passed to `c.body(csv, 200, { 'Content-Type': 'text/csv' })` or set with `c.header('Content-Type', ...)` is documented, also in helpers. Without one, `c.body()` is `application/octet-stream`.
 - **Generic interfaces and classes** (`ApiResponse<T>`, `Paginated<T>`, `c.json<ApiResponse<User>>(...)`, `satisfies`) are documented with `T` filled in. Class instances are documented the way `JSON.stringify` outputs them: getters, methods and `#private` fields are left out, and `toJSON()` is respected.
 - **Thrown errors**: the status is read from `new AppError(404, ...)`, from subclasses (`super(404, ...)`) or from fields (`status = 404`). Errors thrown inside services the handler calls are found up to three calls deep. The body is whatever the closest `app.onError` returns for that status. Without `onError`, only `HTTPException` is documented (as text), because Hono answers every other error with a plain 500.
 - A thrown error whose status is only known at runtime, or one thrown deeper than three calls, is not documented. Add it with `@response 404 {ErrorSchema}`.

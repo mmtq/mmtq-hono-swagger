@@ -1,5 +1,6 @@
 import type { OpenAPIV3 } from 'openapi-types';
-import type { Diagnostic, IRResponse, IRRoute, IRSchema, SecurityRequirement } from './ir';
+import type { Diagnostic, IRFormField, IRResponse, IRRoute, IRSchema, SecurityRequirement } from './ir';
+import { contentTypeSchema } from './content-type';
 import { deepMerge } from './jsdoc-parser';
 
 export interface AssembleConfig {
@@ -124,7 +125,8 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
     const parameters: OpenAPIV3.ParameterObject[] = [];
     const paramObject = route.paramSchema ? flattenObject(resolveSchema(route.paramSchema, doc), doc) : undefined;
     for (const name of route.pathParams) {
-      let schema: any = paramObject?.properties[name] ? { ...paramObject.properties[name] } : { type: 'string' };
+      const checked = paramObject?.properties[name] ?? route.inferredParameters?.find(p => p.in === 'path' && p.name === name)?.schema;
+      let schema: any = checked ? { ...checked } : { type: 'string' };
       const pattern = route.pathParamPatterns?.[name];
       if (pattern && !schema.pattern && (schema.type === 'string' || schema.type === undefined)) {
         // Hono matches the whole segment, while a JSON Schema pattern matches anywhere in the value
@@ -151,20 +153,17 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
     appendParameters(route.querySchema, 'query');
     appendParameters(route.headerSchema, 'header');
     appendParameters(route.cookieSchema, 'cookie');
+    for (const { in: location, name, required, schema } of route.inferredParameters ?? []) {
+      // Header names are case-insensitive
+      const same = (other: string) => (location === 'header' ? other.toLowerCase() === name.toLowerCase() : other === name);
+      if (location === 'path' || (location === 'header' && IGNORED_HEADER_PARAMS.has(name.toLowerCase()))) continue;
+      if (!parameters.some(p => p.in === location && same(p.name))) parameters.push(withDescription({ name, in: location, required, schema }));
+    }
     if (parameters.length > 0) operation.parameters = parameters;
 
     // ---------- Request body ----------
-    if (route.requestBody) {
-      const schema = resolveSchema(route.requestBody, doc);
-      const content: Record<string, OpenAPIV3.MediaTypeObject> = {};
-      if (route.requestBodyType === 'form') {
-        content['multipart/form-data'] = { schema };
-        if (!containsBinary(schema, doc)) content['application/x-www-form-urlencoded'] = { schema };
-      } else {
-        content['application/json'] = { schema };
-      }
-      operation.requestBody = { required: true, content };
-    }
+    const requestBody = buildRequestBody(route, doc);
+    if (requestBody) operation.requestBody = requestBody;
 
     // ---------- Responses ----------
     for (const [status, response] of Object.entries(buildResponses(route.responses, doc))) {
@@ -204,6 +203,62 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
   dedupeComponents(doc);
   // Deep copy: removes `undefined` values and shared object references (which YAML would emit as anchors)
   return JSON.parse(JSON.stringify(doc));
+}
+
+// ---------------------------------------------------------------------------
+// Request body
+// ---------------------------------------------------------------------------
+
+/** JSDoc (`@body`, `@file`) wins, then the validator, then a form the handler reads itself. */
+function buildRequestBody(route: IRRoute, doc: OpenAPIV3.Document): OpenAPIV3.RequestBodyObject | undefined {
+  const declared = route.declaredBody;
+  const validated = route.requestBody ? resolveSchema(route.requestBody, doc) : undefined;
+  if (declared) {
+    let { schema, contentType } = declared;
+    if (!contentType) {
+      // Only `@file` was given: the files come on top of the fields that are known
+      contentType = 'multipart/form-data';
+      if (schema === undefined) {
+        schema = validated !== undefined && route.requestBodyType === 'form'
+          ? validated
+          : route.inferredForm && formSchema(route.inferredForm.schemas, route.inferredForm.fields, doc);
+      }
+    }
+    if (declared.files.length) schema = formSchema(schema === undefined ? [] : [schema], declared.files, doc);
+    return {
+      ...(declared.description ? { description: declared.description } : {}),
+      required: true,
+      content: { [contentType]: { schema: schema ?? contentTypeSchema(contentType) } }
+    };
+  }
+  if (validated !== undefined && route.requestBodyType !== 'form') return { required: true, content: { 'application/json': { schema: validated } } };
+
+  const schema = validated ?? (route.inferredForm && formSchema(route.inferredForm.schemas, route.inferredForm.fields, doc));
+  if (schema === undefined) return undefined;
+  const content: Record<string, OpenAPIV3.MediaTypeObject> = { 'multipart/form-data': { schema } };
+  if (!containsBinary(schema, doc)) content['application/x-www-form-urlencoded'] = { schema };
+  return { required: true, content };
+}
+
+/** One object with every field, so Swagger UI can show an input for each (it cannot for `allOf`). */
+function formSchema(schemas: any[], fields: IRFormField[], doc: OpenAPIV3.Document): any {
+  if (schemas.length === 1 && !fields.length) return schemas[0];
+  const properties: Record<string, any> = {};
+  const required = new Set<string>();
+  for (const schema of schemas) {
+    const flat = flattenObject(schema, doc);
+    Object.assign(properties, flat?.properties);
+    flat?.required.forEach(name => required.add(name));
+  }
+  for (const field of fields) {
+    properties[field.name] = field.schema;
+    if (field.required) required.add(field.name);
+  }
+  return {
+    type: 'object',
+    ...(Object.keys(properties).length ? { properties } : {}),
+    ...(required.size ? { required: [...required] } : {})
+  };
 }
 
 // ---------------------------------------------------------------------------

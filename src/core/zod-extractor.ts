@@ -1,6 +1,6 @@
 import { NULL_SCHEMA, makeNullable, unionOf } from './nullable';
 import { Node, SyntaxKind } from 'ts-morph';
-import type { CallExpression, Type, TypeChecker } from 'ts-morph';
+import type { CallExpression, ParameterDeclaration, Type, TypeChecker } from 'ts-morph';
 import { typeToSchema } from './type-to-schema';
 import {
   unwrapExpression,
@@ -198,7 +198,7 @@ class Converter {
       : this.fromType(node, `Could not find the definition of schema "${truncate(node.getText())}"`);
 
     const key = nodeKey(decl);
-    const name = Node.isVariableDeclaration(decl) || Node.isPropertyAssignment(decl) ? getDeclName(decl) : undefined;
+    const name = Node.isVariableDeclaration(decl) || Node.isPropertyAssignment(decl) ? metaId(valueExpr) ?? getDeclName(decl) : undefined;
     const registry = this.ctx.registry;
     // Module-level declarations cannot depend on factory parameters, so they are safe to cache and register
     const cacheable = isModuleLevel(decl);
@@ -359,12 +359,16 @@ class Converter {
     if (!returnExpr) {
       return this.fromType(callNode, `Could not find the returned schema of ${truncate(callNode.getText())}`);
     }
-    const fnKey = nodeKey(fn);
-    if (this.stack.has(fnKey)) return { schema: {}, optional: false };
+    return this.withArguments(fn, args, () => this.convert(returnExpr)) ?? { schema: {}, optional: false };
+  }
 
-    const params = fn.getParameters();
+  /** Runs `read` with the parameters of `fn` standing for the arguments it is called with. Undefined when `fn` calls itself. */
+  private withArguments<T>(fn: Node & { getParameters(): ParameterDeclaration[] }, args: Node[], read: () => T): T | undefined {
+    const fnKey = nodeKey(fn);
+    if (this.stack.has(fnKey)) return undefined;
+
     const saved: Array<[string, Node | Converted | undefined]> = [];
-    params.forEach((param, i) => {
+    fn.getParameters().forEach((param, i) => {
       const key = nodeKey(param);
       saved.push([key, this.bindings.get(key)]);
       const arg = args[i] ?? param.getInitializer();
@@ -373,7 +377,7 @@ class Converter {
     });
     this.stack.add(fnKey);
     try {
-      return this.convert(returnExpr);
+      return read();
     } finally {
       this.stack.delete(fnKey);
       for (const [key, prev] of saved) {
@@ -381,6 +385,27 @@ class Converter {
         else this.bindings.delete(key);
       }
     }
+  }
+
+  /** The argument a factory parameter stands for (`keys` in `z.enum(keys)`), or the node itself. */
+  private argumentFor(raw: Node): Node {
+    let node = unwrapExpression(raw);
+    for (let i = 0; i < 10 && Node.isIdentifier(node); i++) {
+      const decl = resolveDeclaration(node);
+      const bound = decl && Node.isParameterDeclaration(decl) ? this.boundNode(decl) : undefined;
+      if (!bound) break;
+      node = unwrapExpression(bound);
+    }
+    return node;
+  }
+
+  private readonly boundNode = (parameter: Node): Node | undefined => {
+    const bound = this.bindings.get(nodeKey(parameter));
+    return bound instanceof Node ? bound : undefined;
+  };
+
+  private evaluate(node: Node | undefined): ReturnType<typeof evaluateStatic> {
+    return evaluateStatic(node, this.boundNode);
   }
 
   private factory(name: string, args: Node[], node: Node): Converted {
@@ -428,7 +453,7 @@ class Converter {
       case 'file':
         return ok({ type: 'string', format: 'binary' });
       case 'literal':
-        return ok(literalSchema(args[0] ? evaluateStatic(args[0]) : undefined, args[0], this));
+        return ok(literalSchema(args[0] ? this.evaluate(args[0]) : undefined, args[0], this));
       case 'enum':
       case 'nativeEnum':
         return ok(this.enumSchema(args[0]));
@@ -461,7 +486,7 @@ class Converter {
       }
       case 'discriminatedUnion': {
         // Zod 3: (key, [options]) ; Zod 4: (key, [options]) or ([options]) with inferred key
-        const key = evaluateStaticString(args[0]);
+        const key = evaluateStaticString(args[0], this.boundNode);
         const options = this.listOf(key !== undefined ? args[1] : args[0]);
         const schema: any = { oneOf: options };
         if (key && options.length && options.every(o => typeof o.$ref === 'string')) {
@@ -500,7 +525,7 @@ class Converter {
     const schema = base.schema;
     const resolved = this.ctx.registry ? this.ctx.registry.deref(schema) : schema;
     const type = resolved?.type;
-    const firstNumber = () => evaluateStaticNumber(args[0]);
+    const firstNumber = () => evaluateStaticNumber(args[0], this.boundNode);
 
     switch (name) {
       case 'optional':
@@ -517,17 +542,17 @@ class Converter {
         return { schema, optional: false };
       case 'default':
       case 'prefault': {
-        const value = args[0] ? evaluateStatic(args[0]) : undefined;
+        const value = args[0] ? this.evaluate(args[0]) : undefined;
         return { schema: value === undefined ? schema : withKeyword(schema, { default: value }), optional: true };
       }
       case 'describe': {
-        const description = evaluateStaticString(args[0]);
+        const description = evaluateStaticString(args[0], this.boundNode);
         return { schema: description ? withKeyword(schema, { description }) : schema, optional: base.optional };
       }
       case 'meta':
       case 'openapi': {
-        const metaArg = name === 'openapi' && evaluateStaticString(args[0]) !== undefined ? args[1] : args[0];
-        const meta = metaArg ? evaluateStatic(metaArg) : undefined;
+        const metaArg = name === 'openapi' && evaluateStaticString(args[0], this.boundNode) !== undefined ? args[1] : args[0];
+        const meta = metaArg ? this.evaluate(metaArg) : undefined;
         if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
           const picked: any = {};
           for (const k of ['description', 'example', 'examples', 'title', 'deprecated', 'format'] as const) {
@@ -647,13 +672,13 @@ class Converter {
       // ----- strings -----
       case 'regex': {
         const raw = args[0];
-        const text = raw && Node.isRegularExpressionLiteral(raw) ? raw.getLiteralValue().source : evaluateStaticString(raw);
+        const text = raw && Node.isRegularExpressionLiteral(raw) ? raw.getLiteralValue().source : evaluateStaticString(raw, this.boundNode);
         return text ? { schema: withKeyword(schema, { pattern: text }), optional: base.optional } : base;
       }
       case 'startsWith':
       case 'endsWith':
       case 'includes': {
-        const text = evaluateStaticString(args[0]);
+        const text = evaluateStaticString(args[0], this.boundNode);
         if (!text || type !== 'string') return base;
         const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const pattern = name === 'startsWith' ? `^${escaped}` : name === 'endsWith' ? `${escaped}$` : escaped;
@@ -678,7 +703,13 @@ class Converter {
     const properties: Record<string, any> = {};
     const required: string[] = [];
     if (!raw || depth > 10) return { properties, required };
-    const node = unwrapExpression(raw);
+    const node = this.argumentFor(raw);
+
+    if (Node.isCallExpression(node)) {
+      // `...listQueryFields(['date'])`: a function that returns the fields
+      const fields = this.shapeOfCall(node, depth);
+      if (fields) return fields;
+    }
 
     if (Node.isIdentifier(node) || Node.isPropertyAccessExpression(node)) {
       // `.shape` of another schema, or a variable holding a plain shape object
@@ -687,7 +718,10 @@ class Converter {
         return obj ? { properties: { ...obj.properties }, required: [...obj.required] } : { properties, required };
       }
       const value = getValueExpression(resolveDeclaration(node));
-      if (value && Node.isObjectLiteralExpression(unwrapExpression(value))) return this.shape(value, depth + 1);
+      const target = value && unwrapExpression(value);
+      if (target && Node.isObjectLiteralExpression(target)) return this.shape(target, depth + 1);
+      const fields = target && Node.isCallExpression(target) ? this.shapeOfCall(target, depth) : undefined;
+      if (fields) return fields;
       // Maybe a full schema was passed (e.g. `.extend(OtherSchema)` misuse, or `.merge`)
       const obj = this.objectOf(this.convert(node).schema);
       return obj ? { properties: { ...obj.properties }, required: [...obj.required] } : { properties, required };
@@ -727,6 +761,22 @@ class Converter {
     return { properties, required };
   }
 
+  /** The fields returned by a user function that returns a plain object of schemas; undefined for any other call. */
+  private shapeOfCall(call: CallExpression, depth: number): { properties: Record<string, any>; required: string[] } | undefined {
+    const decl = depth > 10 ? undefined : resolveDeclaration(call.getExpression());
+    if (!decl || !isFunctionDeclarationLike(decl)) return undefined;
+    const fn = unwrapExpression(getValueExpression(decl) ?? decl);
+    if (!(Node.isArrowFunction(fn) || Node.isFunctionExpression(fn) || Node.isFunctionDeclaration(fn) || Node.isMethodDeclaration(fn))) return undefined;
+    const returned = getReturnExpression(fn);
+    if (!returned) return undefined;
+    return this.withArguments(fn, call.getArguments(), () => {
+      let node = this.argumentFor(returned);
+      if (Node.isIdentifier(node)) node = unwrapExpression(getValueExpression(resolveDeclaration(node)) ?? node);
+      if (Node.isObjectLiteralExpression(node)) return this.shape(node, depth + 1);
+      return Node.isCallExpression(node) ? this.shapeOfCall(node, depth + 1) : undefined;
+    });
+  }
+
   objectOf(schema: any): { properties: Record<string, any>; required: string[]; additionalProperties?: any } | undefined {
     const resolved = this.ctx.registry ? this.ctx.registry.deref(schema) : schema;
     if (!resolved || typeof resolved !== 'object') return undefined;
@@ -754,7 +804,7 @@ class Converter {
 
   private listOf(raw: Node | undefined): any[] {
     if (!raw) return [];
-    const node = unwrapExpression(raw);
+    const node = this.argumentFor(raw);
     if (Node.isArrayLiteralExpression(node)) return node.getElements().map(el => this.convert(el).schema);
     const value = getValueExpression(resolveDeclaration(node));
     if (value && Node.isArrayLiteralExpression(unwrapExpression(value))) return this.listOf(value);
@@ -779,14 +829,14 @@ class Converter {
 
   private enumSchema(raw: Node | undefined): any {
     if (!raw) return {};
-    const node = unwrapExpression(raw);
+    const node = this.argumentFor(raw);
     // TS enum declarations: z.nativeEnum(Role) / z.enum(Role)
     const decl = Node.isIdentifier(node) || Node.isPropertyAccessExpression(node) ? resolveDeclaration(node) : undefined;
     if (decl && Node.isEnumDeclaration(decl)) {
       const values = decl.getMembers().map(m => m.getValue()).filter(v => v !== undefined) as Array<string | number>;
       return enumOf(values);
     }
-    const value = evaluateStatic(node);
+    const value = this.evaluate(node);
     if (Array.isArray(value)) return enumOf(value.filter(v => typeof v === 'string' || typeof v === 'number') as Array<string | number>);
     if (value && typeof value === 'object') {
       return enumOf(Object.values(value).filter(v => typeof v === 'string' || typeof v === 'number') as Array<string | number>);
@@ -936,6 +986,17 @@ function getDeclName(decl: Node): string | undefined {
   }
   if (Node.isPropertyAssignment(decl)) return getPropertyName(decl);
   return undefined;
+}
+
+/** Zod's own way to name a schema: the `id` of a final `.meta({ id: 'SessionType' })`. */
+function metaId(value: Node | undefined): string | undefined {
+  const call = value && unwrapExpression(value);
+  if (!call || !Node.isCallExpression(call)) return undefined;
+  const callee = unwrapExpression(call.getExpression());
+  const meta = call.getArguments()[0] && unwrapExpression(call.getArguments()[0]);
+  if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'meta' || !meta || !Node.isObjectLiteralExpression(meta)) return undefined;
+  const id = meta.getProperty('id');
+  return id && Node.isPropertyAssignment(id) ? evaluateStaticString(id.getInitializer()) || undefined : undefined;
 }
 
 function isModuleLevel(decl: Node): boolean {

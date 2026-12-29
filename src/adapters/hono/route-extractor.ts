@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { Node, ts } from 'ts-morph';
 import type { CallExpression, Project, SourceFile } from 'ts-morph';
-import type { Diagnostic, IRResponse, IRRoute, SecurityRequirement, ValidationResult } from '../../core/ir';
+import type { Diagnostic, IRDeclaredBody, IRFormBody, IRResponse, IRRoute, IRSchema, SecurityRequirement, ValidationResult } from '../../core/ir';
 import { extractJSDocHints, extractRouterHints } from '../../core/jsdoc-parser';
 import type { JSDocHints } from '../../core/jsdoc-parser';
 import { SchemaRegistry, extractZodSchemaWithMeta } from '../../core/zod-extractor';
@@ -635,7 +635,7 @@ class HonoRouteExtractor {
   // -------------------------------------------------------------------------
 
   private buildRoutes(expanded: ExpandedRoute[]): IRRoute[] {
-    const analysisCache = new Map<RawRoute, { analysis: HandlerAnalysis; hints: JSDocHints }>();
+    const analysisCache = new Map<RawRoute, { analysis: HandlerAnalysis; hints: JSDocHints; declaredBody?: IRDeclaredBody }>();
     const routes: IRRoute[] = [];
     const seen = new Map<string, IRRoute>();
 
@@ -647,10 +647,12 @@ class HonoRouteExtractor {
         if (isDocsHandler(item.raw.handlers)) hints.ignore = true;
         const analysis = hints.ignore ? { validators: [], responses: [] } : analyzeHandlers(item.raw.handlers, this.handlerOptions());
         if (!hints.ignore && hints.responses?.length) analysis.responses.push(...this.jsdocResponses(item.raw.call, hints));
-        cached = { analysis, hints };
+        const declaredBody = hints.ignore ? undefined : this.jsdocBody(item.raw.call, hints);
+        cached = { analysis, hints, declaredBody };
+        if (!hints.ignore && !declaredBody) this.reportUnknownForm(item.raw.call, analysis);
         analysisCache.set(item.raw, cached);
       }
-      const { analysis, hints } = cached;
+      const { analysis, hints, declaredBody } = cached;
       if (hints.ignore) continue;
 
       for (const variant of toOpenApiPaths(item.path)) {
@@ -672,29 +674,29 @@ class HonoRouteExtractor {
           security: hints.security ?? analysis.security ?? item.middlewareSecurity,
           openapiOverride: hints.override,
           unauthorized: this.unauthorizedResponses(item.errorHandlerApp),
-          validationHandled: analysis.validationHandled
+          validationHandled: analysis.validationHandled,
+          inferredParameters: analysis.inputs?.flatMap(i => i.parameters),
+          inferredForm: this.mergeForms(analysis.inputs),
+          declaredBody
         };
         for (const validator of analysis.validators) {
           switch (validator.target) {
             case 'json':
-              route.requestBody = validator.schema;
-              route.requestBodyType = 'json';
-              break;
             case 'form':
-              route.requestBody = validator.schema;
-              route.requestBodyType = 'form';
+              route.requestBody = bothSchemas(route.requestBodyType === validator.target ? route.requestBody : undefined, validator.schema);
+              route.requestBodyType = validator.target;
               break;
             case 'query':
-              route.querySchema = validator.schema;
+              route.querySchema = bothSchemas(route.querySchema, validator.schema);
               break;
             case 'header':
-              route.headerSchema = validator.schema;
+              route.headerSchema = bothSchemas(route.headerSchema, validator.schema);
               break;
             case 'param':
-              route.paramSchema = validator.schema;
+              route.paramSchema = bothSchemas(route.paramSchema, validator.schema);
               break;
             case 'cookie':
-              route.cookieSchema = validator.schema;
+              route.cookieSchema = bothSchemas(route.cookieSchema, validator.schema);
               break;
           }
         }
@@ -716,6 +718,43 @@ class HonoRouteExtractor {
       }
     }
     return routes;
+  }
+
+  private mergeForms(inputs: HandlerAnalysis['inputs']): IRFormBody | undefined {
+    const forms = (inputs ?? []).flatMap(i => i.form ?? []);
+    return forms.length ? { schemas: forms.flatMap(f => f.schemas), fields: forms.flatMap(f => f.fields) } : undefined;
+  }
+
+  private reportUnknownForm(call: CallExpression, analysis: HandlerAnalysis): void {
+    const form = this.mergeForms(analysis.inputs);
+    if (!form || form.schemas.length || form.fields.length || analysis.validators.some(v => v.target === 'form' || v.target === 'json')) return;
+    this.diagnostics.push({
+      level: 'info',
+      message: 'This route reads a form whose fields could not be determined: add "@body multipart/form-data {Schema}" and "@file <name>"',
+      ...describeLocation(call)
+    });
+  }
+
+  /** The request body stated with `@body` and `@file`. */
+  private jsdocBody(call: CallExpression, hints: JSDocHints): IRDeclaredBody | undefined {
+    if (!hints.body && !hints.files) return undefined;
+    const files = (hints.files ?? []).map(f => ({
+      name: f.name,
+      required: f.required,
+      schema: { type: 'string', format: 'binary', ...(f.description ? { description: f.description } : {}) }
+    }));
+    let schema: any;
+    if (hints.body?.schemaName) {
+      const nameNode = this.findInScope(call, hints.body.schemaName);
+      if (!nameNode) {
+        this.diagnostics.push({ level: 'warning', message: `@body schema "${hints.body.schemaName}" was not found in scope`, ...describeLocation(call) });
+        if (!hints.body.contentType && !files.length) return undefined;
+      } else {
+        schema = extractZodSchemaWithMeta(nameNode, { registry: this.registry, diagnostics: this.diagnostics }).schema;
+      }
+    }
+    const contentType = hints.body?.contentType ?? (files.length ? undefined : 'application/json');
+    return { contentType, schema, description: hints.body?.description, files };
   }
 
   private jsdocResponses(call: CallExpression, hints: JSDocHints): IRResponse[] {
@@ -771,6 +810,11 @@ function isHonoType(node: Node): boolean | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Two validators for the same target both apply: the request has to satisfy the two schemas. */
+function bothSchemas(first: IRSchema | undefined, second: IRSchema): IRSchema {
+  return first ? { jsonSchema: { allOf: [first.jsonSchema, second.jsonSchema] }, isAnonymous: true } : second;
 }
 
 function registeredBefore(a: Order, b: Order): boolean {

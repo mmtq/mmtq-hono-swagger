@@ -1,9 +1,10 @@
 import { Node, SyntaxKind } from 'ts-morph';
-import type { CallExpression, Type } from 'ts-morph';
+import type { CallExpression, ObjectLiteralExpression, Type } from 'ts-morph';
 import type { IRResponse, SecurityRequirement } from '../../core/ir';
 import { extractZodSchemaWithMeta, getSchemaName } from '../../core/zod-extractor';
 import type { ZodExtractContext } from '../../core/zod-extractor';
 import { typeToSchema, literalValuesOfType } from '../../core/type-to-schema';
+import { contentTypeSchema } from '../../core/content-type';
 import {
   unwrapExpression,
   resolveDeclaration,
@@ -11,12 +12,19 @@ import {
   getImportInfo,
   getCalleeNames,
   evaluateStatic,
+  evaluateStaticString,
+  getPropertyName,
   nodeKey,
-  isFunctionLike
+  isFunctionLike,
+  resolveFunction,
+  statusesPassedTo,
+  STATUS_NAMES
 } from '../../core/ast-utils';
 import { extractValidator } from './validator-extractor';
 import type { ExtractedValidator } from './validator-extractor';
 import type { SecurityResolver } from '../../core/security';
+import { collectInputs } from './input-extractor';
+import type { HandlerInputs } from './input-extractor';
 
 export interface HandlerAnalysisOptions {
   zod: ZodExtractContext;
@@ -37,6 +45,8 @@ export interface HandlerAnalysis {
   security?: SecurityRequirement[];
   /** A validator hook answers failed validation itself, so the generic 400 is not what the API sends. */
   validationHandled?: boolean;
+  /** Inputs read from the context and checked with Zod, without a validator. */
+  inputs?: HandlerInputs[];
 }
 
 /** An error thrown with a known HTTP status. Turned into responses using the app's `onError` handler. */
@@ -96,6 +106,7 @@ export function analyzeHandlers(args: Node[], options: HandlerAnalysisOptions): 
     if (isFunctionLike(node)) {
       result.responses.push(...collectResponses(node, options));
       result.thrown!.push(...collectThrownErrors(node));
+      (result.inputs ??= []).push(collectInputs(node, options.zod));
     }
   }
   return result;
@@ -172,20 +183,27 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     return !!decl && Node.isParameterDeclaration(decl) && nodeKey(decl) === ctxKey;
   };
 
-  // `c.status(201); return c.json(body)`: the status set earlier in a block that also holds the response.
-  const statusSetBefore = (call: CallExpression): number[] | undefined => {
-    let found: number[] | undefined;
+  // `c.status(201); return c.json(body)`: what was set earlier in a block that also holds the response.
+  const setBefore = <T>(call: CallExpression, method: string, read: (args: Node[]) => T | undefined): T | undefined => {
+    let found: T | undefined;
     for (const other of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
       const callee = unwrapExpression(other.getExpression());
-      if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'status' || !isCtx(callee.getExpression())) continue;
+      if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== method || !isCtx(callee.getExpression())) continue;
       const statement = other.getParent();
       if (!statement || !Node.isExpressionStatement(statement) || statement.getEnd() > call.getStart()) continue;
       const block = statement.getParent();
       if (!block || !block.getDescendants().includes(call)) continue;
-      const statuses = statusesOf(other.getArguments()[0]);
-      if (statuses) found = statuses;
+      found = read(other.getArguments()) ?? found;
     }
     return found;
+  };
+  const statusSetBefore = (call: CallExpression) => setBefore(call, 'status', args => statusesOf(args[0]));
+  /** From the headers passed to `c.body(data, 200, headers)` / `c.body(data, { headers })`, or `c.header('Content-Type', ...)`. */
+  const contentTypeOf = (call: CallExpression): string | undefined => {
+    const args = call.getArguments();
+    return contentTypeIn(args[2])
+      ?? contentTypeIn(propertyOf(args[1], 'headers'))
+      ?? setBefore(call, 'header', ([name, value]) => (evaluateStaticString(name)?.toLowerCase() === 'content-type' ? mediaType(evaluateStaticString(value)) : undefined));
   };
 
   for (const call of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
@@ -246,7 +264,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
           responses.push({
             statusCode: status,
             schema: { jsonSchema: { type: 'string' }, isAnonymous: true },
-            contentType: method === 'text' ? 'text/plain' : 'text/html',
+            contentType: contentTypeOf(call) ?? (method === 'text' ? 'text/plain' : 'text/html'),
             source: 'inferred'
           });
         }
@@ -254,11 +272,12 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       }
       case 'body': {
         const isNull = args[0] && unwrapExpression(args[0]).getKind() === SyntaxKind.NullKeyword;
+        const contentType = contentTypeOf(call) ?? 'application/octet-stream';
         for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
-            schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: { type: 'string', format: 'binary' }, isAnonymous: true },
-            contentType: isNull ? undefined : 'application/octet-stream',
+            schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: contentTypeSchema(contentType), isAnonymous: true },
+            contentType: isNull ? undefined : contentType,
             source: 'inferred'
           });
         }
@@ -305,12 +324,21 @@ function helperResponses(call: CallExpression, ctxArg: number, options: HandlerA
     // inference of the status). Read it from the helper's body instead.
     const statuses = body().map(r => Number(r.statusCode)).filter(n => n >= 100 && n <= 599);
     return statuses.length ? [...new Set(statuses)] : undefined;
+  }, status => {
+    // The type does not say which content type `c.body()` / `c.text()` sends: read it from the helper's body
+    const raw = body().filter(r => r.contentType && r.contentType !== 'application/json');
+    return raw.find(r => Number(r.statusCode) === status) ?? (new Set(raw.map(r => r.contentType)).size === 1 ? raw[0] : undefined);
   });
   if (fromType) return fromType;
   return isResponseLike(returnType) ? body() : [];
 }
 
-function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => number[] | undefined): IRResponse[] | undefined {
+function typedResponsesOf(
+  type: Type,
+  call: CallExpression,
+  bodyStatuses: () => number[] | undefined,
+  rawResponse: (status: number) => IRResponse | undefined
+): IRResponse[] | undefined {
   const members = unwrapPromise(type);
   const typed = members.filter(m => m.getProperty('_status') && m.getProperty('_format'));
   if (!typed.length) return undefined;
@@ -331,7 +359,7 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
       if (hit !== undefined) statuses = [hit];
     }
     const format = literalValuesOfType(member.getProperty('_format')!.getTypeAtLocation(call))?.[0];
-    const dataType = member.getProperty('_data')?.getTypeAtLocation(call);
+    const dataType = sentType(member) ?? member.getProperty('_data')?.getTypeAtLocation(call);
     let schema: any;
     if (dataType && !dataType.isNever()) {
       try {
@@ -342,11 +370,12 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
     }
     for (const status of statuses) {
       if (format === 'text') {
-        out.push({ statusCode: status, schema: { jsonSchema: { type: 'string' }, isAnonymous: true }, contentType: 'text/plain', source: 'inferred' });
+        out.push({ statusCode: status, schema: { jsonSchema: { type: 'string' }, isAnonymous: true }, contentType: rawResponse(status)?.contentType ?? 'text/plain', source: 'inferred' });
       } else if (format === 'json') {
         out.push({ statusCode: status, schema: schema !== undefined ? { jsonSchema: schema, isAnonymous: true } : undefined, contentType: 'application/json', source: 'inferred' });
       } else {
-        out.push({ statusCode: status, source: 'inferred' });
+        const raw = format === 'body' && status !== 204 && status !== 304 ? rawResponse(status) : undefined;
+        out.push({ statusCode: status, schema: raw?.schema, contentType: raw?.contentType, source: 'inferred' });
       }
     }
   }
@@ -354,26 +383,11 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
 }
 
 /**
- * Status codes written as literals in a helper call: `fail(c, 'x', 404)` or `ApiResponse(c, { code: 404, message })`
- * (object properties named status, statusCode or code).
+ * The type given to `c.json()`. `_data` holds what is left after Hono's `JSONParsed<T>`, where a Date is already a plain
+ * `string` and `unknown` is any JSON value; the alias `JSONRespondReturn<T, Status>` still has the original `T`.
  */
-function statusesPassedTo(call: CallExpression): number[] {
-  const out: number[] = [];
-  const isStatus = (v: unknown): v is number => typeof v === 'number' && v >= 100 && v <= 599;
-  for (const arg of call.getArguments()) {
-    const node = unwrapExpression(arg);
-    if (Node.isObjectLiteralExpression(node)) {
-      for (const prop of node.getProperties()) {
-        if (!Node.isPropertyAssignment(prop) || !(STATUS_NAMES.has(prop.getName()) || prop.getName() === 'code')) continue;
-        const value = prop.getInitializer() ? evaluateStatic(prop.getInitializer()!) : undefined;
-        if (isStatus(value)) out.push(value);
-      }
-      continue;
-    }
-    const value = evaluateStatic(arg);
-    if (isStatus(value)) out.push(value);
-  }
-  return out;
+function sentType(response: Type): Type | undefined {
+  return response.getAliasSymbol()?.getName() === 'JSONRespondReturn' ? response.getAliasTypeArguments()[0] : undefined;
 }
 
 function unwrapPromise(type: Type): Type[] {
@@ -390,27 +404,10 @@ function isResponseLike(type: Type): boolean {
   return unwrapPromise(type).some(t => t.isAny() || t.getSymbol()?.getName() === 'Response' || (t.isIntersection() && t.getIntersectionTypes().some(i => i.getSymbol()?.getName() === 'Response')));
 }
 
-/** The function a callee refers to, if it is user code (not a library or declaration file). */
-function resolveFunction(callee: Node): Node | undefined {
-  const target = unwrapExpression(callee);
-  if (!Node.isIdentifier(target) && !Node.isPropertyAccessExpression(target)) return undefined;
-  const decl = resolveDeclaration(target);
-  if (!decl) return undefined;
-  const fn = isFunctionLike(decl) ? decl : (() => {
-    const value = getValueExpression(decl);
-    return value && isFunctionLike(unwrapExpression(value)) ? unwrapExpression(value) : undefined;
-  })();
-  if (!fn) return undefined;
-  const file = fn.getSourceFile();
-  if (file.isDeclarationFile() || file.getFilePath().includes('/node_modules/')) return undefined;
-  return fn;
-}
-
 // ---------------------------------------------------------------------------
 // Thrown errors
 // ---------------------------------------------------------------------------
 
-const STATUS_NAMES = new Set(['status', 'statusCode', 'httpStatus', 'httpStatusCode']);
 const MAX_THROW_DEPTH = 3;
 
 /**
@@ -656,3 +653,28 @@ function safeTypeToSchema(node: Node): any {
   }
 }
 
+/** The value of an object literal's property, also when the object is a `const`. */
+function propertyOf(raw: Node | undefined, name: string): Node | undefined {
+  const object = objectLiteral(raw);
+  const prop = object?.getProperties().find(p => getPropertyName(p)?.toLowerCase() === name);
+  if (!prop) return undefined;
+  return Node.isPropertyAssignment(prop) ? prop.getInitializer() : Node.isShorthandPropertyAssignment(prop) ? prop.getNameNode() : undefined;
+}
+
+function objectLiteral(raw: Node | undefined): ObjectLiteralExpression | undefined {
+  let node = raw && unwrapExpression(raw);
+  if (Node.isIdentifier(node)) {
+    const value = getValueExpression(resolveDeclaration(node));
+    node = value && unwrapExpression(value);
+  }
+  return Node.isObjectLiteralExpression(node) ? node : undefined;
+}
+
+/** The media type in `{ 'Content-Type': 'text/csv; charset=utf-8' }`; other headers may be computed at runtime. */
+function contentTypeIn(headers: Node | undefined): string | undefined {
+  return mediaType(evaluateStaticString(propertyOf(headers, 'content-type')));
+}
+
+function mediaType(value: string | undefined): string | undefined {
+  return value?.split(';')[0].trim().toLowerCase() || undefined;
+}

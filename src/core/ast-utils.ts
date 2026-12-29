@@ -1,5 +1,5 @@
 import { Node, SyntaxKind, VariableDeclarationKind } from 'ts-morph';
-import type { Symbol as MorphSymbol } from 'ts-morph';
+import type { CallExpression, Symbol as MorphSymbol } from 'ts-morph';
 
 /**
  * Strips syntax that does not change the runtime value of an expression:
@@ -192,32 +192,35 @@ export type StaticValue = string | number | boolean | null | StaticValue[] | { [
 
 const NOT_STATIC = Symbol('not-static');
 type EvalResult = StaticValue | typeof NOT_STATIC;
+type ArgumentLookup = (parameter: Node) => Node | undefined;
 
 /**
  * Evaluates an expression whose value can be known at build time:
  * literals, arrays/objects of literals, template strings, string concatenation,
  * `const` variables (also across imports), enum members and `as const` objects.
  * Returns `undefined` when the value is not statically known.
+ *
+ * `argumentOf` gives the argument a function parameter was called with, when the caller is following a call.
  */
-export function evaluateStatic(node: Node | undefined): StaticValue | undefined {
+export function evaluateStatic(node: Node | undefined, argumentOf?: ArgumentLookup): StaticValue | undefined {
   if (!node) return undefined;
-  const result = evaluate(node, 0);
+  const result = evaluate(node, 0, argumentOf);
   return result === NOT_STATIC ? undefined : result;
 }
 
-export function evaluateStaticString(node: Node | undefined): string | undefined {
-  const value = evaluateStatic(node);
+export function evaluateStaticString(node: Node | undefined, argumentOf?: ArgumentLookup): string | undefined {
+  const value = evaluateStatic(node, argumentOf);
   return typeof value === 'string' ? value : undefined;
 }
 
-export function evaluateStaticNumber(node: Node | undefined): number | undefined {
-  const value = evaluateStatic(node);
+export function evaluateStaticNumber(node: Node | undefined, argumentOf?: ArgumentLookup): number | undefined {
+  const value = evaluateStatic(node, argumentOf);
   if (typeof value === 'number') return value;
   if (typeof value === 'string' && value.trim() !== '' && !isNaN(Number(value))) return Number(value);
   return undefined;
 }
 
-function evaluate(raw: Node, depth: number): EvalResult {
+function evaluate(raw: Node, depth: number, argumentOf?: ArgumentLookup): EvalResult {
   if (depth > 25) return NOT_STATIC;
   const node = unwrapExpression(raw);
 
@@ -229,7 +232,7 @@ function evaluate(raw: Node, depth: number): EvalResult {
   if (Node.isRegularExpressionLiteral(node)) return node.getText();
 
   if (Node.isPrefixUnaryExpression(node)) {
-    const operand = evaluate(node.getOperand(), depth + 1);
+    const operand = evaluate(node.getOperand(), depth + 1, argumentOf);
     if (typeof operand === 'number') {
       if (node.getOperatorToken() === SyntaxKind.MinusToken) return -operand;
       if (node.getOperatorToken() === SyntaxKind.PlusToken) return operand;
@@ -240,7 +243,7 @@ function evaluate(raw: Node, depth: number): EvalResult {
   if (Node.isTemplateExpression(node)) {
     let out = node.getHead().getLiteralText();
     for (const span of node.getTemplateSpans()) {
-      const value = evaluate(span.getExpression(), depth + 1);
+      const value = evaluate(span.getExpression(), depth + 1, argumentOf);
       if (value === NOT_STATIC || (typeof value === 'object' && value !== null)) return NOT_STATIC;
       out += String(value) + span.getLiteral().getLiteralText();
     }
@@ -248,8 +251,8 @@ function evaluate(raw: Node, depth: number): EvalResult {
   }
 
   if (Node.isBinaryExpression(node) && node.getOperatorToken().getKind() === SyntaxKind.PlusToken) {
-    const left = evaluate(node.getLeft(), depth + 1);
-    const right = evaluate(node.getRight(), depth + 1);
+    const left = evaluate(node.getLeft(), depth + 1, argumentOf);
+    const right = evaluate(node.getRight(), depth + 1, argumentOf);
     if (left === NOT_STATIC || right === NOT_STATIC) return NOT_STATIC;
     if (typeof left === 'number' && typeof right === 'number') return left + right;
     if ((typeof left === 'string' || typeof left === 'number') && (typeof right === 'string' || typeof right === 'number')) {
@@ -262,12 +265,12 @@ function evaluate(raw: Node, depth: number): EvalResult {
     const out: StaticValue[] = [];
     for (const el of node.getElements()) {
       if (Node.isSpreadElement(el)) {
-        const spread = evaluate(el.getExpression(), depth + 1);
+        const spread = evaluate(el.getExpression(), depth + 1, argumentOf);
         if (!Array.isArray(spread)) return NOT_STATIC;
         out.push(...spread);
         continue;
       }
-      const value = evaluate(el, depth + 1);
+      const value = evaluate(el, depth + 1, argumentOf);
       if (value === NOT_STATIC) return NOT_STATIC;
       out.push(value);
     }
@@ -281,15 +284,15 @@ function evaluate(raw: Node, depth: number): EvalResult {
         const key = getPropertyName(prop);
         const init = prop.getInitializer();
         if (key === undefined || !init) return NOT_STATIC;
-        const value = evaluate(init, depth + 1);
+        const value = evaluate(init, depth + 1, argumentOf);
         if (value === NOT_STATIC) return NOT_STATIC;
         out[key] = value;
       } else if (Node.isShorthandPropertyAssignment(prop)) {
-        const value = evaluate(prop.getNameNode(), depth + 1);
+        const value = evaluate(prop.getNameNode(), depth + 1, argumentOf);
         if (value === NOT_STATIC) return NOT_STATIC;
         out[prop.getName()] = value;
       } else if (Node.isSpreadAssignment(prop)) {
-        const value = evaluate(prop.getExpression(), depth + 1);
+        const value = evaluate(prop.getExpression(), depth + 1, argumentOf);
         if (!value || typeof value !== 'object' || Array.isArray(value)) return NOT_STATIC;
         Object.assign(out, value);
       } else {
@@ -312,25 +315,32 @@ function evaluate(raw: Node, depth: number): EvalResult {
       if (decl && (Node.isPropertyAssignment(decl) || Node.isShorthandPropertyAssignment(decl))) {
         const init = getValueExpression(decl);
         if (init) {
-          const value = evaluate(init, depth + 1);
+          const value = evaluate(init, depth + 1, argumentOf);
           if (value !== NOT_STATIC) return value;
         }
       }
-      const objectValue = evaluate(node.getExpression(), depth + 1);
+      const objectValue = evaluate(node.getExpression(), depth + 1, argumentOf);
       if (objectValue && typeof objectValue === 'object' && !Array.isArray(objectValue)) {
         const key = Node.isPropertyAccessExpression(node)
           ? node.getName()
-          : evaluate(node.getArgumentExpressionOrThrow(), depth + 1);
+          : evaluate(node.getArgumentExpressionOrThrow(), depth + 1, argumentOf);
         if (typeof key === 'string' && key in objectValue) return objectValue[key];
       }
     } else {
       const decl = resolveDeclaration(node);
+      if (decl && Node.isParameterDeclaration(decl)) {
+        const argument = argumentOf?.(decl);
+        if (argument) {
+          const value = evaluate(argument, depth + 1, argumentOf);
+          if (value !== NOT_STATIC) return value;
+        }
+      }
       if (decl && Node.isVariableDeclaration(decl)) {
         const list = decl.getParent();
         const isConst = Node.isVariableDeclarationList(list) && list.getDeclarationKind() === VariableDeclarationKind.Const;
         const init = decl.getInitializer();
         if (init && isConst) {
-          const value = evaluate(init, depth + 1);
+          const value = evaluate(init, depth + 1, argumentOf);
           if (value !== NOT_STATIC) return value;
         }
       }
@@ -384,4 +394,46 @@ export function describeLocation(node: Node): { sourceFile: string; sourceLine: 
 /** True for function-like nodes that can act as Hono handlers/middleware. */
 export function isFunctionLike(node: Node): boolean {
   return Node.isArrowFunction(node) || Node.isFunctionExpression(node) || Node.isFunctionDeclaration(node) || Node.isMethodDeclaration(node);
+}
+
+/** The function a callee refers to, if it is user code (not a library or declaration file). */
+export function resolveFunction(callee: Node): Node | undefined {
+  const target = unwrapExpression(callee);
+  if (!Node.isIdentifier(target) && !Node.isPropertyAccessExpression(target)) return undefined;
+  const decl = resolveDeclaration(target);
+  if (!decl) return undefined;
+  const fn = isFunctionLike(decl) ? decl : (() => {
+    const value = getValueExpression(decl);
+    return value && isFunctionLike(unwrapExpression(value)) ? unwrapExpression(value) : undefined;
+  })();
+  if (!fn) return undefined;
+  const file = fn.getSourceFile();
+  if (file.isDeclarationFile() || file.getFilePath().includes('/node_modules/')) return undefined;
+  return fn;
+}
+
+/** Property and parameter names that hold an HTTP status. */
+export const STATUS_NAMES = new Set(['status', 'statusCode', 'httpStatus', 'httpStatusCode']);
+
+/**
+ * Status codes written as literals in a helper call: `fail(c, 'x', 404)` or `ApiResponse(c, { code: 404, message })`
+ * (object properties named status, statusCode or code).
+ */
+export function statusesPassedTo(call: CallExpression): number[] {
+  const out: number[] = [];
+  const isStatus = (v: unknown): v is number => typeof v === 'number' && v >= 100 && v <= 599;
+  for (const arg of call.getArguments()) {
+    const node = unwrapExpression(arg);
+    if (Node.isObjectLiteralExpression(node)) {
+      for (const prop of node.getProperties()) {
+        if (!Node.isPropertyAssignment(prop) || !(STATUS_NAMES.has(prop.getName()) || prop.getName() === 'code')) continue;
+        const value = prop.getInitializer() ? evaluateStatic(prop.getInitializer()!) : undefined;
+        if (isStatus(value)) out.push(value);
+      }
+      continue;
+    }
+    const value = evaluateStatic(arg);
+    if (isStatus(value)) out.push(value);
+  }
+  return out;
 }
