@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 The generated document changes for apps that use the patterns below.
 
