@@ -109,6 +109,13 @@ export function isAssertion(node: Node | undefined): boolean {
   return Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isNonNullExpression(node) || Node.isSatisfiesExpression(node);
 }
 
+/** `await schema.safeParseAsync(x)` for the call inside it. */
+export function outermostAwait(node: Node): Node {
+  let current = node;
+  while (Node.isAwaitExpression(current.getParent()) || isAssertion(current.getParent())) current = current.getParent()!;
+  return current;
+}
+
 /** `form.get('x') as File` for the call inside it. */
 export function outermostAssertion(node: Node): Node {
   let current = node;

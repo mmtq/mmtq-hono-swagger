@@ -1,5 +1,5 @@
 import { Node, SyntaxKind } from 'ts-morph';
-import type { CallExpression, ObjectLiteralExpression, Type } from 'ts-morph';
+import type { CallExpression, Type } from 'ts-morph';
 import type { IRResponse, SecurityRequirement } from '../../core/ir';
 import { extractZodSchemaWithMeta, getSchemaName } from '../../core/zod-extractor';
 import type { ZodExtractContext } from '../../core/zod-extractor';
@@ -13,7 +13,6 @@ import {
   getCalleeNames,
   evaluateStatic,
   evaluateStaticString,
-  getPropertyName,
   nodeKey,
   isFunctionLike,
   resolveFunction,
@@ -23,6 +22,7 @@ import {
 import { extractValidator } from './validator-extractor';
 import type { ExtractedValidator } from './validator-extractor';
 import type { SecurityResolver } from '../../core/security';
+import { isWebResponse, objectLiteral, propertyOf, setBefore, statusSetBefore, statusesOf, webResponseStatuses } from './response-status';
 import { collectInputs } from './input-extractor';
 import type { HandlerInputs } from './input-extractor';
 
@@ -188,21 +188,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     return !!decl && Node.isParameterDeclaration(decl) && nodeKey(decl) === ctxKey;
   };
 
-  // `c.status(201); return c.json(body)`: what was set earlier in a block that also holds the response.
-  const setBefore = <T>(call: CallExpression, method: string, read: (args: Node[]) => T | undefined): T | undefined => {
-    let found: T | undefined;
-    for (const other of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
-      const callee = unwrapExpression(other.getExpression());
-      if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== method || !isCtx(callee.getExpression())) continue;
-      const statement = other.getParent();
-      if (!statement || !Node.isExpressionStatement(statement) || statement.getEnd() > call.getStart()) continue;
-      const block = statement.getParent();
-      if (!block || !block.getDescendants().includes(call)) continue;
-      found = read(other.getArguments()) ?? found;
-    }
-    return found;
-  };
-  const statusSetBefore = (call: CallExpression) => setBefore(call, 'status', args => statusesOf(args[0]));
+  const statusBefore = (call: CallExpression) => statusSetBefore(fn, isCtx, call);
   /**
    * From the headers passed to `c.body(data, 200, headers)` / `c.body(data, { headers })`, or `c.header('Content-Type', ...)`.
    * `c.text()` and `c.html()` replace any content type but the one in their third argument.
@@ -212,7 +198,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     if (method === 'text' || method === 'html') return contentTypeIn(args[2]);
     return contentTypeIn(args[2])
       ?? contentTypeIn(propertyOf(args[1], 'headers'))
-      ?? setBefore(call, 'header', ([name, value]) => (evaluateStaticString(name)?.toLowerCase() === 'content-type' ? mediaType(evaluateStaticString(value)) : undefined));
+      ?? setBefore(fn, isCtx, call, 'header', ([name, value]) => (evaluateStaticString(name)?.toLowerCase() === 'content-type' ? mediaType(evaluateStaticString(value)) : undefined));
   };
 
   for (const call of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
@@ -253,7 +239,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     const method = callee.getName();
     switch (method) {
       case 'json': {
-        const statuses = statusesOf(args[1]) ?? statusSetBefore(call) ?? [200];
+        const statuses = statusesOf(args[1]) ?? statusBefore(call) ?? [200];
         // c.json<ApiResponse<User>>(...) documents the declared type, not the literal's narrower type
         const typeArg = call.getTypeArguments()[0];
         const jsonSchema = !infer ? undefined : typeArg ? safeTypeToSchema(typeArg) : args[0] ? safeTypeToSchema(args[0]) : undefined;
@@ -269,7 +255,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       }
       case 'text':
       case 'html': {
-        for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
+        for (const status of statusesOf(args[1]) ?? statusBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: { jsonSchema: { type: 'string' }, isAnonymous: true },
@@ -283,7 +269,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       case 'body': {
         const isNull = args[0] && unwrapExpression(args[0]).getKind() === SyntaxKind.NullKeyword;
         const contentType = contentTypeOf(call, method) ?? 'application/octet-stream';
-        for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
+        for (const status of statusesOf(args[1]) ?? statusBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: contentTypeSchema(contentType), isAnonymous: true },
@@ -335,13 +321,14 @@ function returnedResponses(fn: Node, infer: boolean): IRResponse[] {
       const decl = resolveDeclaration(node);
       if (Node.isVariableDeclaration(decl)) add(decl.getInitializer(), depth + 1);
     } else if (Node.isNewExpression(node) && isWebResponse(node.getExpression())) {
-      out.push(...webResponses(node.getArguments(), infer));
+      const [body, init] = node.getArguments();
+      for (const status of webResponseStatuses(node) ?? []) out.push(webResponse(status, body, init, infer));
     } else if (Node.isCallExpression(node)) {
       const callee = unwrapExpression(node.getExpression());
       if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'json' || !isWebResponse(callee.getExpression())) return;
-      const [data, init] = node.getArguments();
+      const [data] = node.getArguments();
       const jsonSchema = infer && data ? safeTypeToSchema(data) : undefined;
-      for (const status of statusesOf(propertyOf(init, 'status')) ?? [200]) {
+      for (const status of webResponseStatuses(node) ?? []) {
         out.push({
           statusCode: status,
           schema: jsonSchema !== undefined ? { jsonSchema, isAnonymous: true } : undefined,
@@ -359,18 +346,7 @@ function returnedResponses(fn: Node, infer: boolean): IRResponse[] {
   return out;
 }
 
-function isWebResponse(raw: Node): boolean {
-  const node = unwrapExpression(raw);
-  if (!Node.isIdentifier(node) || node.getText() !== 'Response') return false;
-  const decl = resolveDeclaration(node);
-  return !decl || decl.getSourceFile().isDeclarationFile();
-}
-
-/** `new Response(body, init)`: one response for each status it can have. */
-function webResponses([body, init]: Node[], infer: boolean): IRResponse[] {
-  return (statusesOf(propertyOf(init, 'status')) ?? [200]).map(status => webResponse(status, body, init, infer));
-}
-
+/** `new Response(body, init)` for one of the statuses it can have. */
 function webResponse(status: number, body: Node | undefined, init: Node | undefined, infer: boolean): IRResponse {
   const node = body && unwrapExpression(body);
   const unknown: IRResponse = { statusCode: status, source: 'inferred' };
@@ -712,60 +688,12 @@ function isInsideTypedCall(call: CallExpression, names: Set<string>): boolean {
   return isTypedHelper(callee, names);
 }
 
-/** Possible status codes of a status argument: literal, constant, enum, `{ status: 201 }`, or a literal-union type. */
-export function statusesOf(node: Node | undefined): number[] | undefined {
-  if (!node) return undefined;
-  const value = evaluateStatic(node);
-  if (typeof value === 'number') return [value];
-  if (typeof value === 'string' && /^\d{3}$/.test(value)) return [Number(value)];
-  if (value && typeof value === 'object' && !Array.isArray(value) && typeof (value as any).status === 'number') {
-    return [(value as any).status];
-  }
-  const target = unwrapExpression(node);
-  if (Node.isObjectLiteralExpression(target)) {
-    const statusProp = target.getProperty('status');
-    if (statusProp && Node.isPropertyAssignment(statusProp)) return statusesOf(statusProp.getInitializer());
-    return undefined;
-  }
-  // `status as 201` asserts the status even when `status` itself is typed as any status code
-  return statusesOfType(node) ?? (target !== node ? statusesOfType(target) : undefined);
-}
-
-/** Status codes of a literal (union) type; a union of more than 10 codes (e.g. ContentfulStatusCode) is "unknown". */
-function statusesOfType(node: Node): number[] | undefined {
-  try {
-    const literals = literalValuesOfType(node.getType());
-    const numbers = literals?.filter((v): v is number => typeof v === 'number');
-    if (numbers && numbers.length && numbers.length === literals!.length && numbers.length <= 10) return numbers;
-  } catch {
-    // ignore
-  }
-  return undefined;
-}
-
 function safeTypeToSchema(node: Node): any {
   try {
     return typeToSchema(node.getType(), node);
   } catch {
     return undefined;
   }
-}
-
-/** The value of an object literal's property, also when the object is a `const`. */
-function propertyOf(raw: Node | undefined, name: string): Node | undefined {
-  const object = objectLiteral(raw);
-  const prop = object?.getProperties().find(p => getPropertyName(p)?.toLowerCase() === name);
-  if (!prop) return undefined;
-  return Node.isPropertyAssignment(prop) ? prop.getInitializer() : Node.isShorthandPropertyAssignment(prop) ? prop.getNameNode() : undefined;
-}
-
-function objectLiteral(raw: Node | undefined): ObjectLiteralExpression | undefined {
-  let node = raw && unwrapExpression(raw);
-  if (Node.isIdentifier(node)) {
-    const value = getValueExpression(resolveDeclaration(node));
-    node = value && unwrapExpression(value);
-  }
-  return Node.isObjectLiteralExpression(node) ? node : undefined;
 }
 
 /** The media type in `{ 'Content-Type': 'text/csv; charset=utf-8' }`; other headers may be computed at runtime. */

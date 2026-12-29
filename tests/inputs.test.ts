@@ -417,3 +417,76 @@ describe('forms of the request and forms from elsewhere', () => {
     }
   });
 });
+
+describe('is a missing or bad value rejected?', () => {
+  const required: Record<string, string> = {
+    'status-before': `const r = z.string().safeParse(c.req.query('x')); if (!r.success) { c.status(400); return c.json({ e: 1 }); } return c.json({ v: r.data });`,
+    'web-response': `const r = z.string().safeParse(c.req.query('x')); if (!r.success) return new Response('bad', { status: 400 }); return c.json({ v: r.data });`,
+    'web-json': `const r = z.string().safeParse(c.req.query('x')); if (!r.success) return Response.json({ e: 1 }, { status: 422 }); return c.json({ v: r.data });`,
+    direct: `if (!z.string().safeParse(c.req.query('x')).success) return c.json({ e: 1 }, 400); return c.json({ v: 1 });`,
+    'direct-async': `if (!(await z.string().safeParseAsync(c.req.query('x'))).success) return c.json({ e: 1 }, 400); return c.json({ v: 1 });`,
+    'direct-error': `if (z.string().safeParse(c.req.query('x')).error) return c.json({ e: 1 }, 400); return c.json({ v: 1 });`,
+    ternary: `const r = z.string().safeParse(c.req.query('x')); return r.success ? c.json({ v: 1 }) : c.json({ e: 1 }, 400);`,
+    'ternary-negated': `const { success } = z.string().safeParse(c.req.query('x')); return !success ? c.json({ e: 1 }, 400) : c.json({ v: 1 });`,
+    'missing-rejected': `const raw = c.req.query('x'); if (!raw) return c.json({ e: 1 }, 400); return c.json({ v: z.string().parse(raw) });`,
+    'present-or-rejected': `const raw = c.req.query('x'); if (raw) return c.json({ v: z.string().parse(raw) }); return c.json({ e: 1 }, 400);`,
+    'other-condition': `if (c.req.query('other') === 'a') return c.json({ v: z.string().parse(c.req.query('x')) }); return c.json({ v: 2 });`,
+    'helper-rejected': `const x = present(c); if (!x) return c.json({ e: 1 }, 400); return c.json({ x });`,
+  };
+  const optional: Record<string, string> = {
+    'accepted-web': `const r = z.string().safeParse(c.req.query('x')); if (!r.success) return new Response('fine'); return c.json({ v: r.data });`,
+    'accepted-ternary': `const r = z.string().safeParse(c.req.query('x')); return r.success ? c.json({ v: 1 }) : c.json({ v: 2 });`,
+    'inner-ternary': `const r = z.string().safeParse(c.req.query('x')); const v = r.success ? 1 : 2; return c.json({ v });`,
+    'if-present': `const raw = c.req.query('x'); let v; if (raw) v = z.string().parse(raw); return c.json({ v });`,
+    'if-defined': `const raw = c.req.query('x'); let v; if (raw !== undefined) v = z.string().parse(raw); return c.json({ v });`,
+    'ternary-present': `const raw = c.req.query('x'); const v = raw ? z.string().parse(raw) : undefined; return c.json({ v });`,
+    'and-present': `const raw = c.req.query('x'); const v = raw && z.string().parse(raw); return c.json({ v });`,
+    'read-twice': `const v = c.req.query('x') ? z.string().parse(c.req.query('x')) : null; return c.json({ v });`,
+    'early-return': `const raw = c.req.query('x'); if (raw === undefined) return c.json({ v: null }); return c.json({ v: z.string().parse(raw) });`,
+    'if-present-safe': `const raw = c.req.query('x'); if (raw) { const r = z.string().safeParse(raw); if (!r.success) return c.json({ e: 1 }, 400); } return c.json({ v: 1 });`,
+    'helper-early': `return c.json({ x: present(c) });`,
+    'helper-guarded': `return c.json({ x: c.req.query('x') ? always(c) : null });`,
+  };
+  const { doc } = scan({
+    'src/app.ts': `${HEADER}
+      import type { Context } from 'hono';
+      const app = new Hono();
+      const present = (c: Context) => { const raw = c.req.query('x'); if (!raw) return undefined; return z.string().parse(raw); };
+      const always = (c: Context) => z.string().parse(c.req.query('x'));
+      ${Object.entries({ ...required, ...optional }).map(([name, body]) => `app.get('/${name}', async (c) => { ${body} });`).join('\n')}
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+  const isRequired = (name: string) => byName((doc.paths[`/${name}`] as any).get).x?.required;
+
+  it.each(Object.keys(required))('requires the input: %s', name => expect(isRequired(name)).toBe(true));
+  it.each(Object.keys(optional))('does not require the input: %s', name => expect(isRequired(name)).toBe(false));
+});
+
+describe('is a form entry a file, and is it required?', () => {
+  const bodies: Record<string, string> = {
+    'direct-dot': `const body = await c.req.parseBody(); if (!(body.file instanceof File)) return c.json({ e: 1 }, 400); return c.json({ n: body.file.size });`,
+    'direct-key': `const body = await c.req.parseBody(); if (!(body['file'] instanceof File)) return c.json({ e: 1 }, 400); return c.json({ n: body['file'].size });`,
+    'direct-get': `const form = await c.req.formData(); if (!(form.get('file') instanceof File)) return c.json({ e: 1 }, 400); return c.json({ n: 1 });`,
+    'size-check': `const form = await c.req.formData(); const file = form.get('file'); if (file instanceof File) { if (file.size > 9) return c.json({ e: 1 }, 413); return c.json({ n: 1 }); } return c.json({ e: 1 }, 400);`,
+    'direct-optional': `const body = await c.req.parseBody(); if (body.file instanceof File) return c.json({ n: body.file.size }); return c.json({ n: 0 });`,
+    'optional-checked': `const form = await c.req.formData(); const file = form.get('file'); if (file && !(file instanceof File)) return c.json({ e: 1 }, 400); return c.json({ n: file?.size });`,
+    text: `const form = await c.req.formData(); const file = form.get('file'); if (!file || file instanceof File) return c.json({ e: 1 }, 400); return c.json({ file });`,
+    'text-direct': `const body = await c.req.parseBody(); if (body.file instanceof File) return c.json({ e: 1 }, 400); return c.json({ file: body.file });`,
+  };
+  const { doc } = scan({
+    'src/app.ts': `${HEADER}
+      const app = new Hono();
+      ${Object.entries(bodies).map(([name, body]) => `app.post('/${name}', async (c) => { ${body} });`).join('\n')}
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+  const schema = (name: string) => (doc.paths[`/${name}`] as any).post.requestBody.content['multipart/form-data'].schema;
+  const file = { type: 'object', properties: { file: { type: 'string', format: 'binary' } } };
+
+  it.each(['direct-dot', 'direct-key', 'direct-get', 'size-check'])('requires the file: %s', name => {
+    expect(schema(name)).toEqual({ ...file, required: ['file'] });
+  });
+  it.each(['direct-optional', 'optional-checked'])('does not require the file: %s', name => expect(schema(name)).toEqual(file));
+  it.each(['text', 'text-direct'])('documents no file for a field where files are rejected: %s', name => {
+    expect(schema(name)).toEqual({ type: 'object' });
+  });
+});

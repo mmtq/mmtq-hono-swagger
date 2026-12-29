@@ -7,14 +7,12 @@ import {
   resolveDeclaration,
   getPropertyName,
   evaluateStaticString,
-  isFunctionLike,
-  statusesPassedTo
+  isFunctionLike
 } from '../../core/ast-utils';
 import {
   MAX_DEPTH,
   frameOf,
   helperFrame,
-  isContext,
   isRequestObject,
   requestMethod,
   parameterArguments,
@@ -22,10 +20,12 @@ import {
   resolveDeclarationOf,
   initializerOf,
   unwrapAwait,
-  isAssertion,
-  outermostAssertion
+  outermostAssertion,
+  outermostAwait
 } from './frame';
 import type { Frame } from './frame';
+import { endsRequest, failedCheckEndsRequest, failureIsCaught, isSkipped } from './rejection';
+import type { StateOf } from './rejection';
 import type { IRFormBody, IRParameter } from '../../core/ir';
 
 /** Inputs a handler reads from the context itself, instead of through `zValidator`. */
@@ -91,7 +91,25 @@ function readParsed(call: CallExpression, frame: Frame, zod: ZodExtractContext, 
 
   const { schema, optional } = extractZodSchemaWithMeta(schemaNode, zod, callsOf(frame));
   const enforced = (!callee.getName().startsWith('safe') || failedCheckEndsRequest(call, frame)) && !failureIsCaught(call, frame);
-  document(source, { schema, required: !optional && enforced }, enforced, zod, inputs);
+  document(source, { schema, required: !optional && enforced && !mayBeMissing(call, source, frame) }, enforced, zod, inputs);
+}
+
+/** `if (raw) schema.parse(raw)`: the check is skipped when there is no value, and nothing else asks for one. */
+function mayBeMissing(call: Node, source: InputSource, frame: Frame): boolean {
+  if (source.kind !== 'value') return false;
+  const missing = (in_: Frame): StateOf => node => {
+    const read = Node.isIdentifier(node) || Node.isCallExpression(node) || Node.isPropertyAccessExpression(node) || Node.isElementAccessExpression(node)
+      ? sourceOf(node, in_) : undefined;
+    return read?.kind === 'value' && read.in === source.in && read.name === source.name && !read.fallback ? 'missing' : undefined;
+  };
+  if (!isSkipped(call, frame, missing)) return false;
+  for (let f: Frame | undefined = frame; f; f = f.caller) {
+    if (endsRequest(f, missing(f))) return false;
+    // `const id = parseId(c); if (!id) return c.json(..., 400)`
+    const result = f.call && outermostAwait(f.call).getParent();
+    if (f.caller && Node.isVariableDeclaration(result) && endsRequest(f.caller, node => (Node.isIdentifier(node) && resolveDeclaration(node) === result ? 'missing' : undefined), { after: result })) return false;
+  }
+  return true;
 }
 
 /** Fields of a spread that the object around it also sets: after the spread (the input is not used) or before it (a default). */
@@ -262,30 +280,35 @@ function readFile(call: CallExpression, frame: Frame, inputs: HandlerInputs): vo
   const add = (name: string, required: boolean) => {
     const { fields } = formOf(inputs);
     const file = { type: 'string', format: 'binary' };
-    if (!fields.some(f => f.name === name)) fields.push({ name, required, schema: many ? { type: 'array', items: file } : file });
+    const known = fields.find(f => f.name === name);
+    if (known) known.required ||= required;
+    else fields.push({ name, required, schema: many ? { type: 'array', items: file } : file });
   };
   const consider = (read: Node) => {
     const name = formField(read, frame);
     if (!name) return;
     const holder = outermostAssertion(read);
     const decl = Node.isBindingElement(read) ? read : holder.getParent();
+    let uses: Node[] = [];
+    let isFile = isFileType(holder) || isFileCheck(holder.getParent());
     if (decl && (Node.isBindingElement(decl) || Node.isVariableDeclaration(decl))) {
       const nameNode = decl.getNameNode();
       if (!Node.isIdentifier(nameNode)) return;
-      const uses = usesOf(decl, nameNode.getText(), frame);
-      const isFile = isFileType(nameNode) || uses.some(use => isFileType(use) || isFileCheck(use.getParent()));
-      if (isFile) add(name, failureEndsRequest(frame, n => Node.isIdentifier(n) && uses.includes(n), decl));
-    } else if (isFileType(holder)) {
-      add(name, false);
+      uses = usesOf(decl, nameNode.getText(), frame);
+      isFile = isFileType(nameNode) || uses.some(use => isFileType(use) || isFileCheck(use.getParent()));
     }
+    if (!isFile) return;
+    // The variable, or the same field read again: `if (!(body.file instanceof File)) ...; body.file.size`
+    const when = (state: 'no-file' | 'file'): StateOf => node => (uses.includes(node) || (!Node.isBindingElement(node) && formField(node, frame) === name) ? state : undefined);
+    // `if (title instanceof File) return c.json(..., 400)`: the field is a text
+    if (endsRequest(frame, when('file'), { always: true })) return;
+    add(name, endsRequest(frame, when('no-file')));
   };
 
   if (isFormEntryCall(call, frame)) consider(call);
   if (requestMethod(call, frame) !== 'parseBody') return;
   // `const body = await c.req.parseBody()`, then `body.file` / `body['file']`, or `const { file } = await c.req.parseBody()`
-  let holder: Node = call;
-  while (Node.isAwaitExpression(holder.getParent()) || isAssertion(holder.getParent())) holder = holder.getParent()!;
-  const decl = holder.getParent();
+  const decl = outermostAwait(call).getParent();
   if (!decl || !Node.isVariableDeclaration(decl)) return;
   const nameNode = decl.getNameNode();
   if (Node.isObjectBindingPattern(nameNode)) {
@@ -419,107 +442,6 @@ function typeNames(node: Node): string[] {
   } catch {
     return [];
   }
-}
-
-// ---------------------------------------------------------------------------
-// Is a missing or invalid value rejected?
-// ---------------------------------------------------------------------------
-
-/** `safeParse` only makes an input mandatory when a failed result ends the request. */
-function failedCheckEndsRequest(call: CallExpression, frame: Frame): boolean {
-  let holder: Node = call;
-  while (Node.isAwaitExpression(holder.getParent()) || isAssertion(holder.getParent())) holder = holder.getParent()!;
-  const decl = holder.getParent();
-  if (!decl || !Node.isVariableDeclaration(decl)) return false;
-  const nameNode = decl.getNameNode();
-  /** `result.success`, or `success` in `const { success, error } = ...` */
-  const part = (name: string): ((node: Node) => boolean) => {
-    if (Node.isObjectBindingPattern(nameNode)) {
-      const element = nameNode.getElements().find(e => boundName(e) === name);
-      return node => !!element && Node.isIdentifier(node) && resolveDeclaration(node) === element;
-    }
-    return node => Node.isPropertyAccessExpression(node) && node.getName() === name && resolveDeclaration(node.getExpression()) === decl;
-  };
-  return failureEndsRequest(frame, part('success'), decl, part('error'));
-}
-
-/** `try { schema.parse(...) } catch { fallback }`, here or around the call to a helper: a bad value is accepted. */
-function failureIsCaught(call: Node, frame: Frame): boolean {
-  for (let node: Node | undefined = call; node && node !== frame.fn; node = node.getParent()) {
-    const parent = node.getParent();
-    if (!Node.isTryStatement(parent) || parent.getTryBlock() !== node) continue;
-    const handler = parent.getCatchClause()?.getBlock();
-    if (handler) return !fails(handler, frame, true);
-  }
-  return !!frame.caller && !!frame.call && failureIsCaught(frame.call, frame.caller);
-}
-
-/** Looks for `if (!ok) throw ...`, `if (!ok) return c.json(..., 400)`, or `if (ok) return x; throw ...`. */
-function failureEndsRequest(frame: Frame, isTarget: (node: Node) => boolean, after: Node, isError: (node: Node) => boolean = () => false): boolean {
-  for (const statement of frame.fn.getDescendantsOfKind(SyntaxKind.IfStatement)) {
-    if (statement.getStart() < after.getEnd()) continue;
-    const condition = statement.getExpression();
-    if (rejects(condition, isTarget) || accepts(condition, isError)) {
-      if (fails(statement.getThenStatement(), frame, true)) return true;
-    } else if (accepts(condition, isTarget) || rejects(condition, isError)) {
-      const otherwise = statement.getElseStatement();
-      if (otherwise && fails(otherwise, frame, true)) return true;
-      // What follows the `if` only runs for a bad value when the `if` itself returned
-      const next = !otherwise && returns(statement.getThenStatement(), frame) ? statement.getNextSiblings() : [];
-      if (next.some(s => fails(s, frame, false))) return true;
-    }
-  }
-  return false;
-}
-
-/** Is the condition true whenever the value is missing or invalid? */
-function rejects(raw: Node, isTarget: (node: Node) => boolean): boolean {
-  const node = unwrapExpression(raw);
-  if (Node.isPrefixUnaryExpression(node) && node.getOperatorToken() === SyntaxKind.ExclamationToken) return accepts(node.getOperand(), isTarget);
-  if (!Node.isBinaryExpression(node)) return false;
-  const operator = node.getOperatorToken().getKind();
-  if (operator === SyntaxKind.BarBarToken) return rejects(node.getLeft(), isTarget) || rejects(node.getRight(), isTarget);
-  if (operator !== SyntaxKind.EqualsEqualsEqualsToken && operator !== SyntaxKind.EqualsEqualsToken) return false;
-  const left = unwrapExpression(node.getLeft());
-  const right = node.getRight().getText();
-  // `file === null`, `result.success === false`, `typeof file === 'string'` (a form entry is a string or a File)
-  if (isTarget(left)) return right === 'null' || right === 'undefined' || right === 'false';
-  return Node.isTypeOfExpression(left) && isTarget(unwrapExpression(left.getExpression())) && /^['"`]string['"`]$/.test(right);
-}
-
-/** Is the condition exactly "the value is there": `ok`, `file instanceof File`? */
-function accepts(raw: Node, isTarget: (node: Node) => boolean): boolean {
-  const node = unwrapExpression(raw);
-  if (isTarget(node)) return true;
-  return Node.isBinaryExpression(node) && node.getOperatorToken().getKind() === SyntaxKind.InstanceOfKeyword && isTarget(unwrapExpression(node.getLeft()));
-}
-
-/**
- * The statement throws, or returns an error response. A response without a visible status (`fail(c, 'bad')`) counts as
- * `unknownStatus`; `c.json(body)` is a 200.
- */
-function fails(statement: Node, frame: Frame, unknownStatus: boolean): boolean {
-  return own(statement, frame).some(node => {
-    if (Node.isThrowStatement(node)) return true;
-    if (!Node.isReturnStatement(node)) return false;
-    return node.getDescendantsOfKind(SyntaxKind.CallExpression).some(call => {
-      const callee = unwrapExpression(call.getExpression());
-      const onContext = Node.isPropertyAccessExpression(callee) && isContext(callee.getExpression(), frame);
-      if (onContext && callee.getName() === 'notFound') return true;
-      if (!onContext && !call.getArguments().some(a => isContext(a, frame))) return false;
-      const statuses = statusesPassedTo(call);
-      return statuses.length ? statuses.some(status => status >= 400) : !onContext && unknownStatus;
-    });
-  });
-}
-
-function returns(statement: Node, frame: Frame): boolean {
-  return own(statement, frame).some(node => Node.isReturnStatement(node));
-}
-
-/** The statement and what is inside it, without nested functions. */
-function own(statement: Node, frame: Frame): Node[] {
-  return [statement, ...statement.getDescendants()].filter(node => node.getFirstAncestor(a => isFunctionLike(a)) === frame.fn);
 }
 
 // ---------------------------------------------------------------------------
