@@ -283,3 +283,137 @@ describe('@body and @formFile', () => {
     expect(body('/invalid')).toBeUndefined();
   });
 });
+
+describe('where the values of a parsed object come from', () => {
+  const { doc, result } = scan({
+    'src/app.ts': `${HEADER}
+      import type { Context } from 'hono';
+      const Q = z.object({ id: z.string(), userId: z.string(), page: z.string() });
+      const F = z.object({ title: z.string() });
+      const session = { userId: 'x' };
+      const app = new Hono();
+      app.get('/spread/:id', (c) => c.json(Q.parse({ ...c.req.query(), id: c.req.param('id'), userId: session.userId })));
+      app.get('/defaults', (c) => c.json(Q.parse({ page: '1', ...c.req.query() })));
+      app.post('/spread-body/:id', async (c) => {
+        const body = await c.req.parseBody();
+        return c.json(Q.parse({ ...body, id: c.req.param('id'), userId: session.userId }));
+      });
+      app.post('/rest', async (c) => {
+        const { file, ...fields } = await c.req.parseBody();
+        if (!(file instanceof File)) return c.json({ message: 'file' }, 400);
+        return c.json(F.extend({ file: z.string().optional() }).parse(fields));
+      });
+      app.get('/rest', (c) => {
+        const { page, ...rest } = c.req.query();
+        return c.json({ page, rest: Q.parse(rest) });
+      });
+      app.post('/accepted', async (c) => {
+        const r = F.safeParse(await c.req.parseBody());
+        return c.json({ v: r.success ? 1 : 2 });
+      });
+      app.post('/entries', async (c) => {
+        const form = await c.req.formData();
+        return c.json(F.parse(Object.fromEntries(form.entries())));
+      });
+
+      const sortParam = (c: Context, keys: [string, ...string[]]) => z.enum(keys).optional().parse(c.req.query('sort'));
+      const limitParam = (c: Context, { max = 100 }: { max?: number } = {}) => z.coerce.number().max(max).parse(c.req.query('limit'));
+      const small = (c: Context, max: number) => limitParam(c, { max });
+      app.get('/sort', (c) => c.json({ s: sortParam(c, ['a', 'b']), l: limitParam(c) }));
+      app.get('/limit', (c) => c.json({ l: small(c, 50) }));
+      app.get('/other-sort', (c) => c.json({ s: sortParam(c, ['z']) }));
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+  const params = (path: string) => byName((doc.paths[path] as any).get);
+  const form = (path: string) => (doc.paths[path] as any).post.requestBody.content['multipart/form-data'].schema;
+  const string = { type: 'string' };
+
+  it('leaves out the fields an object sets itself after a spread', () => {
+    expect(Object.keys(params('/spread/{id}')).sort()).toEqual(['id', 'page']);
+    expect(params('/spread/{id}').id.in).toBe('path');
+    expect(params('/spread/{id}').page.required).toBe(true);
+    expect(form('/spread-body/{id}')).toEqual({ type: 'object', properties: { page: string }, required: ['page'] });
+  });
+
+  it('makes a field with a default before the spread optional', () => {
+    const p = params('/defaults');
+    expect([p.id.required, p.userId.required, p.page.required]).toEqual([true, true, false]);
+  });
+
+  it('reads the fields of a rest variable, without the ones named next to it', () => {
+    expect(form('/rest')).toEqual({
+      type: 'object', properties: { title: string, file: { type: 'string', format: 'binary' } }, required: ['title', 'file'],
+    });
+    expect(Object.keys(params('/rest'))).toEqual(['id', 'userId']);
+  });
+
+  it('requires no form field when a failed check is accepted', () => {
+    expect(form('/accepted')).toEqual({ type: 'object', properties: { title: string } });
+  });
+
+  it('reads Object.fromEntries(form.entries())', () => {
+    expect(form('/entries')).toEqual({ $ref: '#/components/schemas/F' });
+  });
+
+  it('uses the arguments of a helper in the schema it builds', () => {
+    expect(params('/sort').sort).toMatchObject({ required: false, schema: { type: 'string', enum: ['a', 'b'] } });
+    expect(params('/sort').limit.schema.maximum).toBe(100);
+    expect(params('/limit').limit.schema.maximum).toBe(50);
+    expect(params('/other-sort').sort.schema.enum).toEqual(['z']);
+    expect(result.diagnostics!.filter(d => d.level === 'warning')).toEqual([]);
+  });
+});
+
+describe('forms of the request and forms from elsewhere', () => {
+  const { doc } = scan({
+    'src/app.ts': `${HEADER}
+      import type { Context } from 'hono';
+      const app = new Hono();
+      app.post('/fetched', async (c) => {
+        const res = await fetch('http://x');
+        const form = await res.formData();
+        const doc = form.get('doc') as File;
+        return c.json({ n: doc.size });
+      });
+      app.post('/assigned', async (c) => {
+        let form: FormData;
+        try { form = await c.req.formData(); } catch { return c.json({ message: 'form' }, 400); }
+        const doc = form.get('doc') as File;
+        return c.json({ n: doc.size });
+      });
+      app.post('/caught', async (c) => {
+        const form = await c.req.formData().catch(() => null);
+        if (!form) return c.json({ message: 'form' }, 400);
+        const doc = form.get('doc') as File;
+        return c.json({ n: doc.size });
+      });
+      app.post('/raw', async (c) => {
+        const form = await c.req.raw.formData();
+        const doc = form.get('doc') as File;
+        return c.json({ n: doc.size });
+      });
+      app.post('/request', async (c) => {
+        const { req } = c;
+        const raw = c.req.raw;
+        const form = await raw.clone().formData();
+        const doc = form.get('doc') as File;
+        return c.json({ n: doc.size, url: req.url });
+      });
+      const fileOf = (c: Context, form: FormData) => { const doc = form.get('doc') as File; return doc.size; };
+      app.post('/passed', async (c) => c.json({ n: fileOf(c, await c.req.formData()) }));
+      app.post('/passed-fetched', async (c) => c.json({ n: fileOf(c, await (await fetch('http://x')).formData()) }));
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+  const body = (path: string) => (doc.paths[path] as any).post.requestBody;
+
+  it('ignores a form read from another service', () => {
+    expect(body('/fetched')).toBeUndefined();
+    expect(body('/passed-fetched')).toBeUndefined();
+  });
+
+  it('keeps the form of the request however it is read', () => {
+    for (const path of ['/assigned', '/caught', '/raw', '/request', '/passed']) {
+      expect(Object.keys(body(path)?.content['multipart/form-data'].schema.properties ?? {}), path).toEqual(['doc']);
+    }
+  });
+});

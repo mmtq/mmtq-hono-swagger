@@ -384,7 +384,30 @@ class Converter {
     const callKey = `call:${nodeKey(call)}:${call.getEnd()}`;
     if (this.stack.has(callKey)) return undefined;
 
-    // Arguments are resolved first: they can refer to the same parameters (`page(page(item))`)
+    const values = this.argumentValues(fn, args);
+    const saved = values.map(([key]) => [key, this.bindings.get(key)] as const);
+    values.forEach(this.bind);
+    this.stack.add(callKey);
+    try {
+      return read();
+    } finally {
+      this.stack.delete(callKey);
+      saved.forEach(this.bind);
+    }
+  }
+
+  /** Lets the parameters of a function stand for the arguments it is called with, for as long as this converter is used. */
+  enter(fn: Node, args: Node[]): void {
+    if (hasParameters(fn)) this.argumentValues(fn, args).forEach(this.bind);
+  }
+
+  private readonly bind = ([key, value]: readonly [string, Node | Converted | undefined]): void => {
+    if (value) this.bindings.set(key, value);
+    else this.bindings.delete(key);
+  };
+
+  /** Arguments are resolved before any is bound: they can refer to the same parameters (`page(page(item))`) */
+  private argumentValues(fn: { getParameters(): ParameterDeclaration[] }, args: Node[]): Array<[string, Node | Converted | undefined]> {
     const values: Array<[string, Node | Converted | undefined]> = [];
     fn.getParameters().forEach((param, i) => {
       const arg = args[i] ?? param.getInitializer();
@@ -402,20 +425,7 @@ class Converter {
         values.push([nodeKey(param), this.valueOf(arg)]);
       }
     });
-
-    const saved = values.map(([key]) => [key, this.bindings.get(key)] as const);
-    const bind = ([key, value]: readonly [string, Node | Converted | undefined]) => {
-      if (value) this.bindings.set(key, value);
-      else this.bindings.delete(key);
-    };
-    values.forEach(bind);
-    this.stack.add(callKey);
-    try {
-      return read();
-    } finally {
-      this.stack.delete(callKey);
-      saved.forEach(bind);
-    }
+    return values;
   }
 
   /** What an argument stands for right now: itself, or the value of the parameter it passes on. */
@@ -966,8 +976,15 @@ export function extractZodSchema(node: Node, _typeChecker?: TypeChecker, ctx: Zo
 }
 
 /** Like extractZodSchema, but also reports whether the schema is optional (`.optional()`, `.default()`). */
-export function extractZodSchemaWithMeta(node: Node, ctx: ZodExtractContext = {}): { schema: any; optional: boolean } {
-  return new Converter(ctx).convert(node);
+export function extractZodSchemaWithMeta(
+  node: Node,
+  ctx: ZodExtractContext = {},
+  /** The calls that lead to the function `node` is in, outermost first */
+  calls: Array<{ fn: Node; args: Node[] }> = []
+): { schema: any; optional: boolean } {
+  const converter = new Converter(ctx);
+  for (const { fn, args } of calls) converter.enter(fn, args);
+  return converter.convert(node);
 }
 
 /** The fields of an object schema (also behind a `$ref`), or undefined when it is not an object. */
@@ -1039,6 +1056,10 @@ function looksLikeSchemaReceiver(node: Node): boolean {
 }
 
 /** A user-written function (with a body) that we can inline. Declarations from .d.ts files (e.g. Zod's own methods) are excluded. */
+function hasParameters(fn: Node): fn is Node & { getParameters(): ParameterDeclaration[] } {
+  return Node.isArrowFunction(fn) || Node.isFunctionExpression(fn) || Node.isFunctionDeclaration(fn) || Node.isMethodDeclaration(fn);
+}
+
 function isFunctionDeclarationLike(decl: Node): boolean {
   const sf = decl.getSourceFile();
   if (sf.isDeclarationFile() || sf.isInNodeModules()) return false;

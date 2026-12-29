@@ -5,14 +5,27 @@ import type { ZodExtractContext } from '../../core/zod-extractor';
 import {
   unwrapExpression,
   resolveDeclaration,
-  getValueExpression,
   getPropertyName,
   evaluateStaticString,
-  nodeKey,
   isFunctionLike,
-  resolveFunction,
   statusesPassedTo
 } from '../../core/ast-utils';
+import {
+  MAX_DEPTH,
+  frameOf,
+  helperFrame,
+  isContext,
+  isRequestObject,
+  requestMethod,
+  parameterArguments,
+  argumentFor,
+  resolveDeclarationOf,
+  initializerOf,
+  unwrapAwait,
+  isAssertion,
+  outermostAssertion
+} from './frame';
+import type { Frame } from './frame';
 import type { IRFormBody, IRParameter } from '../../core/ir';
 
 /** Inputs a handler reads from the context itself, instead of through `zValidator`. */
@@ -22,30 +35,18 @@ export interface HandlerInputs {
   form?: IRFormBody;
 }
 
-/** One function on the way from the handler to a helper, with the arguments it was called with. */
-interface Frame {
-  fn: Node;
-  /** Key of the parameter that holds the Hono context */
-  ctxKey: string;
-  args: Node[];
-  caller?: Frame;
-  /** The call in `caller` that leads here */
-  call?: Node;
-}
-
 type Location = 'query' | 'path' | 'header';
 /** One value, read by name */
 interface ValueSource { kind: 'value'; in: Location | 'form'; name: string; fallback: boolean }
-/** Every value of a location: `c.req.query()`, `await c.req.parseBody()` */
-interface WholeSource { kind: 'whole'; in: Location | 'form' }
-/** `{ page: c.req.query('page'), ...body }`; a spread has no `key` */
-interface ObjectSource { kind: 'object'; parts: Array<{ key?: string; source: InputSource }> }
+/** Every value of a location: `c.req.query()`, `await c.req.parseBody()`; `without` are the ones taken out by `{ file, ...rest }` */
+interface WholeSource { kind: 'whole'; in: Location | 'form'; without?: string[] }
+/** `{ page: c.req.query('page'), ...body }`; a spread has no `key`, and a value from elsewhere has no `source` */
+interface ObjectSource { kind: 'object'; parts: Array<{ key?: string; source?: InputSource }> }
 type InputSource = ValueSource | WholeSource | ObjectSource;
 
 const PARSE_METHODS = new Set(['parse', 'parseAsync', 'safeParse', 'safeParseAsync']);
 const REQUEST_READERS: Record<string, Location> = { query: 'query', queries: 'query', param: 'path', header: 'header' };
 const FORM_READERS = new Set(['formData', 'parseBody']);
-const MAX_DEPTH = 3;
 
 /**
  * Finds inputs that are read from the context and checked with Zod, in the handler and in the helpers it passes the
@@ -88,12 +89,22 @@ function readParsed(call: CallExpression, frame: Frame, zod: ZodExtractContext, 
   const schemaNode = argumentFor(callee.getExpression(), frame);
   if (isParameter(schemaNode)) return;
 
-  const { schema, optional } = extractZodSchemaWithMeta(schemaNode, zod);
+  const { schema, optional } = extractZodSchemaWithMeta(schemaNode, zod, callsOf(frame));
   const enforced = (!callee.getName().startsWith('safe') || failedCheckEndsRequest(call, frame)) && !failureIsCaught(call, frame);
   document(source, { schema, required: !optional && enforced }, enforced, zod, inputs);
 }
 
-function document(source: InputSource, value: { schema: any; required: boolean }, enforced: boolean, zod: ZodExtractContext, inputs: HandlerInputs): void {
+/** Fields of a spread that the object around it also sets: after the spread (the input is not used) or before it (a default). */
+interface Overrides { replaced: string[]; defaulted: string[] }
+
+function document(
+  source: InputSource,
+  value: { schema: any; required: boolean },
+  enforced: boolean,
+  zod: ZodExtractContext,
+  inputs: HandlerInputs,
+  { replaced, defaulted }: Overrides = { replaced: [], defaulted: [] }
+): void {
   if (source.kind === 'value') {
     const field = { name: source.name, required: value.required && !source.fallback, schema: value.schema };
     if (source.in === 'form') formOf(inputs).fields.push(field);
@@ -103,16 +114,36 @@ function document(source: InputSource, value: { schema: any; required: boolean }
   // Only an object can describe the fields; other data derived from an upload (parsed rows) is not the form itself
   const fields = objectFields(value.schema, zod);
   if (!fields) return;
-  const field = (name: string) => ({ schema: fields.properties[name], required: enforced && fields.required.includes(name) });
+  const field = (name: string) => ({ schema: fields.properties[name], required: enforced && fields.required.includes(name) && !defaulted.includes(name) });
   if (source.kind === 'whole') {
-    if (source.in === 'form') formOf(inputs).schemas.push(value.schema);
-    else for (const name of Object.keys(fields.properties)) addParameter(inputs, { in: source.in, name, ...field(name) });
+    const without = [...replaced, ...(source.without ?? [])];
+    const names = Object.keys(fields.properties).filter(name => !without.includes(name));
+    if (source.in !== 'form') {
+      for (const name of names) addParameter(inputs, { in: source.in, name, ...field(name) });
+    } else if (enforced && !without.length && !defaulted.length) {
+      formOf(inputs).schemas.push(value.schema);
+    } else {
+      const required = names.filter(name => field(name).required);
+      formOf(inputs).schemas.push({
+        type: 'object',
+        properties: Object.fromEntries(names.map(name => [name, fields.properties[name]])),
+        ...(required.length ? { required } : {})
+      });
+    }
     return;
   }
-  for (const part of source.parts) {
-    if (part.key === undefined) document(part.source, value, enforced, zod, inputs);
-    else if (part.key in fields.properties) document(part.source, field(part.key), enforced, zod, inputs);
-  }
+  source.parts.forEach((part, i) => {
+    if (!part.source) return;
+    if (part.key === undefined) {
+      const keys = (parts: ObjectSource['parts']) => parts.flatMap(p => p.key ?? []);
+      document(part.source, value, enforced, zod, inputs, {
+        replaced: [...replaced, ...keys(source.parts.slice(i + 1))],
+        defaulted: [...defaulted, ...keys(source.parts.slice(0, i))]
+      });
+    } else if (part.key in fields.properties && !replaced.includes(part.key)) {
+      document(part.source, field(part.key), enforced, zod, inputs);
+    }
+  });
 }
 
 function addParameter(inputs: HandlerInputs, parameter: IRParameter): void {
@@ -139,9 +170,10 @@ function sourceOf(raw: Node, frame: Frame, depth = 0): InputSource | undefined {
         : Node.isPropertyAssignment(prop) ? prop.getInitializer()
         : Node.isShorthandPropertyAssignment(prop) ? prop.getNameNode() : undefined;
       const source = value && sourceOf(value, frame, depth + 1);
-      if (source) parts.push({ key: Node.isSpreadAssignment(prop) ? undefined : getPropertyName(prop), source });
+      const key = getPropertyName(prop);
+      if (key !== undefined || Node.isSpreadAssignment(prop)) parts.push({ key, source });
     }
-    return parts.length ? { kind: 'object', parts } : undefined;
+    return parts.some(part => part.source) ? { kind: 'object', parts } : undefined;
   }
 
   if (Node.isCallExpression(node)) {
@@ -156,7 +188,7 @@ function sourceOf(raw: Node, frame: Frame, depth = 0): InputSource | undefined {
     if (field) return { kind: 'value', in: 'form', name: field, fallback: false };
     const callee = unwrapExpression(node.getExpression());
     const [first] = node.getArguments();
-    if (callee.getText() === 'Object.fromEntries' && first && isFormData(first)) return { kind: 'whole', in: 'form' };
+    if (callee.getText() === 'Object.fromEntries' && first && isFormData(entriesReceiver(first), frame)) return { kind: 'whole', in: 'form' };
     return undefined;
   }
 
@@ -179,6 +211,13 @@ function sourceOf(raw: Node, frame: Frame, depth = 0): InputSource | undefined {
       if (field) return { kind: 'value', in: 'form', name: field, fallback: false };
       // `const { page } = c.req.query()`
       const value = initializerOf(decl);
+      if (value && isRest(decl)) {
+        // `const { file, ...fields } = await c.req.parseBody()`: everything but the fields named next to it
+        const rest = sourceOf(value, frame, depth + 1);
+        const named = decl.getParent().getElements().filter(e => Node.isBindingElement(e) && e !== decl).map(e => boundName(e as BindingElement));
+        if (rest?.kind === 'whole') return { ...rest, without: [...(rest.without ?? []), ...named] };
+        return comesFromFormHelper(node, frame) ? { kind: 'whole', in: 'form' } : undefined;
+      }
       const whole = value && Node.isCallExpression(unwrapAwait(value)) ? sourceOf(value, frame, depth + 1) : undefined;
       if (whole?.kind === 'whole' && whole.in !== 'form') return { kind: 'value', in: whole.in, name: boundName(decl), fallback: !!decl.getInitializer() };
       return comesFromFormHelper(node, frame) ? { kind: 'whole', in: 'form' } : undefined;
@@ -196,7 +235,7 @@ function hasValue(node: Node): boolean {
 function comesFromFormHelper(node: Node, frame: Frame): boolean {
   const value = initializerOf(resolveDeclarationOf(node));
   const call = value && unwrapAwait(value);
-  if (!call || !Node.isCallExpression(call) || isFormData(call)) return false;
+  if (!call || !Node.isCallExpression(call) || isFormData(call, frame)) return false;
   const helper = helperFrame(call, frame);
   return !!helper && readsForm(helper, 0);
 }
@@ -241,7 +280,7 @@ function readFile(call: CallExpression, frame: Frame, inputs: HandlerInputs): vo
     }
   };
 
-  if (isFormEntryCall(call)) consider(call);
+  if (isFormEntryCall(call, frame)) consider(call);
   if (requestMethod(call, frame) !== 'parseBody') return;
   // `const body = await c.req.parseBody()`, then `body.file` / `body['file']`, or `const { file } = await c.req.parseBody()`
   let holder: Node = call;
@@ -261,9 +300,10 @@ function readFile(call: CallExpression, frame: Frame, inputs: HandlerInputs): vo
 
 /** The form field a node reads: `form.get('x')`, `body.x`, `body['x']`, or `x` in `const { x } = await c.req.parseBody()`. */
 function formField(node: Node, frame: Frame): string | undefined {
-  if (Node.isCallExpression(node)) return isFormEntryCall(node) ? nameArgument(node, frame) : undefined;
+  if (Node.isCallExpression(node)) return isFormEntryCall(node, frame) ? nameArgument(node, frame) : undefined;
   if (Node.isBindingElement(node)) {
     const decl = node.getParent().getParent();
+    if (isRest(node)) return undefined;
     if (!Node.isVariableDeclaration(decl) || !isParsedBody(decl.getInitializer(), frame)) return undefined;
     return boundName(node);
   }
@@ -273,6 +313,11 @@ function formField(node: Node, frame: Frame): string | undefined {
     return Node.isPropertyAccessExpression(node) ? node.getName() : evaluateStaticString(node.getArgumentExpression(), parameterArguments(frame));
   }
   return undefined;
+}
+
+/** `rest` in `{ x, ...rest }` */
+function isRest(element: BindingElement): boolean {
+  return !!element.getDotDotDotToken();
 }
 
 /** `x` in `{ x }`, `{ x: renamed }` and `{ 'x': renamed }`. */
@@ -290,9 +335,9 @@ function isFormRead(call: CallExpression, frame: Frame): boolean {
   return !!method && FORM_READERS.has(method);
 }
 
-/** `form.get('x')` or `form.getAll('x')` on a FormData that was received (not one built with `new FormData()` to send elsewhere). */
-function isFormEntryCall(call: CallExpression): boolean {
-  return entryMethod(call) !== undefined && isFormData((unwrapExpression(call.getExpression()) as PropertyAccessExpression).getExpression());
+/** `form.get('x')` or `form.getAll('x')` on the FormData of the request. */
+function isFormEntryCall(call: CallExpression, frame: Frame): boolean {
+  return entryMethod(call) !== undefined && isFormData((unwrapExpression(call.getExpression()) as PropertyAccessExpression).getExpression(), frame);
 }
 
 function entryMethod(call: CallExpression): string | undefined {
@@ -300,11 +345,53 @@ function entryMethod(call: CallExpression): string | undefined {
   return Node.isPropertyAccessExpression(callee) && /^get(All)?$/.test(callee.getName()) ? callee.getName() : undefined;
 }
 
-function isFormData(raw: Node): boolean {
+/** `form` in `form.entries()`, as in `Object.fromEntries(form.entries())`; any other node itself. */
+function entriesReceiver(raw: Node): Node {
+  const node = unwrapExpression(raw);
+  const callee = Node.isCallExpression(node) && !node.getArguments().length ? unwrapExpression(node.getExpression()) : undefined;
+  return Node.isPropertyAccessExpression(callee) && callee.getName() === 'entries' ? callee.getExpression() : raw;
+}
+
+/** A FormData the client sent: not one built with `new FormData()`, or read from the response of another service. */
+function isFormData(raw: Node, frame: Frame): boolean {
+  return typeNames(raw).join() === 'FormData' && comesFromRequest(raw, frame);
+}
+
+function comesFromRequest(raw: Node, frame: Frame, depth = 0): boolean {
+  if (depth > 6) return false;
   const node = unwrapAwait(raw);
-  if (typeNames(raw).join() !== 'FormData') return false;
-  const value = Node.isIdentifier(node) ? initializerOf(resolveDeclarationOf(node)) : undefined;
-  return !value || !Node.isNewExpression(unwrapExpression(value));
+  const follow = (value: Node) => comesFromRequest(value, frame, depth + 1);
+
+  if (Node.isIdentifier(node)) {
+    const decl = resolveDeclaration(node);
+    if (decl && Node.isParameterDeclaration(decl)) {
+      // A parameter nobody gave a value for: nothing says the form is from elsewhere
+      const argument = parameterArguments(frame)(decl);
+      return !argument || follow(argument);
+    }
+    // `let form; try { form = await c.req.formData() } catch { ... }`
+    const values = decl ? [initializerOf(decl), ...assignmentsTo(decl, node.getText())] : [];
+    return values.some(value => value && follow(value));
+  }
+  if (Node.isPropertyAccessExpression(node)) return isRequestObject(node.getExpression(), frame) || follow(node.getExpression()); // c.var.form
+  if (Node.isBinaryExpression(node)) return follow(node.getLeft()) || follow(node.getRight());
+  if (Node.isConditionalExpression(node)) return follow(node.getWhenTrue()) || follow(node.getWhenFalse());
+  if (!Node.isCallExpression(node)) return false;
+
+  // A helper that is given the request: `readForm(c)`, `parseForm(c.req.raw)`
+  if (node.getArguments().some(argument => isRequestObject(argument, frame))) return true;
+  const callee = unwrapExpression(node.getExpression());
+  if (!Node.isPropertyAccessExpression(callee)) return false;
+  // `c.req.formData()`, `c.get('form')`, `c.req.formData().catch(() => null)`
+  return isRequestObject(callee.getExpression(), frame) || (/^(then|catch|finally)$/.test(callee.getName()) && follow(callee.getExpression()));
+}
+
+/** The values given to a variable after its declaration: `form = ...` */
+function assignmentsTo(decl: Node, name: string): Node[] {
+  const scope = decl.getFirstAncestor(isFunctionLike) ?? decl.getSourceFile();
+  return scope.getDescendantsOfKind(SyntaxKind.BinaryExpression)
+    .filter(n => n.getOperatorToken().getKind() === SyntaxKind.EqualsToken && n.getLeft().getText() === name && resolveDeclaration(n.getLeft()) === decl)
+    .map(n => n.getRight());
 }
 
 /** Where the function reads a variable. */
@@ -436,64 +523,11 @@ function own(statement: Node, frame: Frame): Node[] {
 }
 
 // ---------------------------------------------------------------------------
-// Context, helpers and arguments
+// Arguments and schemas
 // ---------------------------------------------------------------------------
-
-function frameOf(fn: Node, ctxIndex: number, args: Node[], caller?: Frame, call?: Node): Frame | undefined {
-  const ctx = (fn as { getParameters?(): Node[] }).getParameters?.()[ctxIndex];
-  return ctx ? { fn, ctxKey: nodeKey(ctx), args, caller, call } : undefined;
-}
-
-/** The frame of a user function that receives the context: `parseCampusId(c)`. Undefined for recursion. */
-function helperFrame(call: CallExpression, frame: Frame): Frame | undefined {
-  const args = call.getArguments();
-  const ctxIndex = args.findIndex(a => isContext(a, frame));
-  const fn = ctxIndex >= 0 ? resolveFunction(call.getExpression()) : undefined;
-  if (!fn) return undefined;
-  for (let f: Frame | undefined = frame; f; f = f.caller) if (f.fn === fn) return undefined;
-  return frameOf(fn, ctxIndex, args, frame, call);
-}
-
-function isContext(expr: Node, frame: Frame): boolean {
-  const node = unwrapExpression(expr);
-  const decl = Node.isIdentifier(node) ? resolveDeclaration(node) : undefined;
-  return !!decl && Node.isParameterDeclaration(decl) && nodeKey(decl) === frame.ctxKey;
-}
-
-/** `query` for `c.req.query(...)` on the Hono context. */
-function requestMethod(call: CallExpression, frame: Frame): string | undefined {
-  const callee = unwrapExpression(call.getExpression());
-  if (!Node.isPropertyAccessExpression(callee)) return undefined;
-  const req = unwrapExpression(callee.getExpression());
-  if (!Node.isPropertyAccessExpression(req) || req.getName() !== 'req' || !isContext(req.getExpression(), frame)) return undefined;
-  return callee.getName();
-}
 
 function nameArgument(call: CallExpression, frame: Frame): string | undefined {
   return evaluateStaticString(call.getArguments()[0], parameterArguments(frame));
-}
-
-/** Looks up what the parameters of a helper (and of the helpers that called it) were called with. */
-function parameterArguments(frame: Frame): (parameter: Node) => Node | undefined {
-  return parameter => {
-    for (let f: Frame | undefined = frame; f; f = f.caller) {
-      const index = ((f.fn as { getParameters?(): Node[] }).getParameters?.() ?? []).indexOf(parameter);
-      if (index >= 0) return f.args[index] ?? (Node.isParameterDeclaration(parameter) ? parameter.getInitializer() : undefined);
-    }
-    return undefined;
-  };
-}
-
-function argumentFor(raw: Node, frame: Frame): Node {
-  const lookup = parameterArguments(frame);
-  let node = unwrapExpression(raw);
-  for (let i = 0; i <= MAX_DEPTH && Node.isIdentifier(node); i++) {
-    const decl = resolveDeclaration(node);
-    const argument = decl && Node.isParameterDeclaration(decl) ? lookup(decl) : undefined;
-    if (!argument) break;
-    node = unwrapExpression(argument);
-  }
-  return node;
 }
 
 /** Does the schema expression still depend on a parameter nobody gave a value for? */
@@ -504,6 +538,11 @@ function isParameter(node: Node): boolean {
   return !!decl && (Node.isParameterDeclaration(decl) || Node.isBindingElement(decl));
 }
 
+/** The calls that lead to this function, outermost first: they give the parameters used in its schemas a value. */
+function callsOf(frame: Frame): Array<{ fn: Node; args: Node[] }> {
+  return [...(frame.caller ? callsOf(frame.caller) : []), ...(frame.call ? [{ fn: frame.fn, args: frame.args }] : [])];
+}
+
 function isZodSchema(node: Node): boolean {
   try {
     const type = node.getType();
@@ -511,36 +550,4 @@ function isZodSchema(node: Node): boolean {
   } catch {
     return false;
   }
-}
-
-function resolveDeclarationOf(raw: Node): Node | undefined {
-  const node = unwrapAwait(raw);
-  return Node.isIdentifier(node) ? resolveDeclaration(node) : undefined;
-}
-
-/** The initializer a variable, or a destructured name, is taken from. */
-function initializerOf(decl: Node | undefined): Node | undefined {
-  if (decl && Node.isBindingElement(decl)) {
-    // One level only: `const { fields } = value`
-    const variable = decl.getParent().getParent();
-    return Node.isVariableDeclaration(variable) ? variable.getInitializer() : undefined;
-  }
-  return getValueExpression(decl);
-}
-
-function unwrapAwait(raw: Node): Node {
-  let node = unwrapExpression(raw);
-  while (Node.isAwaitExpression(node)) node = unwrapExpression(node.getExpression());
-  return node;
-}
-
-function isAssertion(node: Node | undefined): boolean {
-  return Node.isParenthesizedExpression(node) || Node.isAsExpression(node) || Node.isNonNullExpression(node) || Node.isSatisfiesExpression(node);
-}
-
-/** `form.get('x') as File` for the call inside it. */
-function outermostAssertion(node: Node): Node {
-  let current = node;
-  while (isAssertion(current.getParent())) current = current.getParent()!;
-  return current;
 }
