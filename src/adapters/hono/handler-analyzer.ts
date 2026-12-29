@@ -1,5 +1,5 @@
 import { Node, SyntaxKind } from 'ts-morph';
-import type { CallExpression, Type } from 'ts-morph';
+import type { CallExpression, ParameterDeclaration, Type } from 'ts-morph';
 import type { IRResponse, SecurityRequirement } from '../../core/ir';
 import { extractZodSchemaWithMeta, getSchemaName } from '../../core/zod-extractor';
 import type { ZodExtractContext } from '../../core/zod-extractor';
@@ -11,6 +11,7 @@ import {
   getValueExpression,
   getImportInfo,
   getCalleeNames,
+  getPropertyName,
   evaluateStatic,
   evaluateStaticString,
   nodeKey,
@@ -171,7 +172,7 @@ function expandHandler(origin: Node, raw: Node, out: HandlerItem[], depth: numbe
  * The first parameter of the handler is the Hono Context; only calls on *that* parameter are considered,
  * so `map.get()`, `fetch().json()` etc. are never mistaken for responses.
  */
-export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxIndex = 0, depth = 0, visited = new Set<string>()): FoundResponse[] {
+export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxIndex = 0, depth = 0, visited = new Set<string>(), defaults?: Map<Node, number>): FoundResponse[] {
   const responses: FoundResponse[] = [];
   visited.add(nodeKey(fn));
   const params = (fn as any).getParameters?.() as Node[] | undefined;
@@ -189,6 +190,8 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
   };
 
   const statusBefore = (call: CallExpression) => statusSetBefore(fn, isCtx, call);
+  /** A status argument the call of this helper left to its default is that default, not all its type allows. */
+  const passedStatuses = (node: Node | undefined) => (node && defaults?.has(node) ? [defaults.get(node)!] : statusesOf(node));
   /**
    * From the headers passed to `c.body(data, 200, headers)` / `c.body(data, { headers })`, or `c.header('Content-Type', ...)`.
    * `c.text()` and `c.html()` replace any content type but the one in their third argument.
@@ -239,7 +242,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     const method = callee.getName();
     switch (method) {
       case 'json': {
-        const statuses = statusesOf(args[1]) ?? statusBefore(call) ?? [200];
+        const statuses = passedStatuses(args[1]) ?? statusBefore(call) ?? [200];
         // c.json<ApiResponse<User>>(...) documents the declared type, not the literal's narrower type
         const typeArg = call.getTypeArguments()[0];
         const jsonSchema = !infer ? undefined : typeArg ? safeTypeToSchema(typeArg) : args[0] ? safeTypeToSchema(args[0]) : undefined;
@@ -255,7 +258,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       }
       case 'text':
       case 'html': {
-        for (const status of statusesOf(args[1]) ?? statusBefore(call) ?? [200]) {
+        for (const status of passedStatuses(args[1]) ?? statusBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: { jsonSchema: { type: 'string' }, isAnonymous: true },
@@ -269,7 +272,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       case 'body': {
         const isNull = args[0] && unwrapExpression(args[0]).getKind() === SyntaxKind.NullKeyword;
         const contentType = contentTypeOf(call, method) ?? 'application/octet-stream';
-        for (const status of statusesOf(args[1]) ?? statusBefore(call) ?? [200]) {
+        for (const status of passedStatuses(args[1]) ?? statusBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: contentTypeSchema(contentType), isAnonymous: true },
@@ -281,7 +284,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
         break;
       }
       case 'redirect':
-        for (const status of statusesOf(args[1]) ?? [302]) {
+        for (const status of passedStatuses(args[1]) ?? [302]) {
           responses.push({ statusCode: status, description: 'Redirect', source: 'inferred' });
         }
         break;
@@ -289,7 +292,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
         responses.push({ statusCode: 404, description: 'Not Found', source: 'inferred' });
         break;
       case 'newResponse':
-        for (const status of statusesOf(args[1]) ?? [200]) {
+        for (const status of passedStatuses(args[1]) ?? [200]) {
           const contentType = contentTypeOf(call, method);
           const schema = contentType && args[0]?.getKind() !== SyntaxKind.NullKeyword ? { jsonSchema: contentTypeSchema(contentType), isAnonymous: true } : undefined;
           responses.push({ statusCode: status, schema, contentType: schema && contentType, source: 'inferred', sentWith: 'body' });
@@ -385,7 +388,7 @@ function helperResponses(call: CallExpression, ctxArg: number, options: HandlerA
     return [];
   }
   const fn = depth < 3 ? resolveFunction(call.getExpression()) : undefined;
-  const body = () => (fn && !visited.has(nodeKey(fn)) ? collectResponses(fn, options, ctxArg, depth + 1, new Set(visited)) : []);
+  const body = () => (fn && !visited.has(nodeKey(fn)) ? collectResponses(fn, options, ctxArg, depth + 1, new Set(visited), defaultedStatuses(call, fn)) : []);
 
   const fromType = typedResponsesOf(returnType, call, () => {
     // The type has no usable status (e.g. `c.json<T>(data, 201)`: one explicit type argument turns off
@@ -401,6 +404,59 @@ function helperResponses(call: CallExpression, ctxArg: number, options: HandlerA
   });
   if (fromType) return fromType;
   return isResponseLike(returnType) ? body() : [];
+}
+
+/**
+ * The status a helper uses when the call leaves it out: `ok(c)` for `(c, code = 200)` or `({ code = 200 } = {})`.
+ * Undefined unless every status the helper passes on is either written out or such a default.
+ */
+function defaultStatus(call: CallExpression): number | undefined {
+  const fn = resolveFunction(call.getExpression());
+  const found = new Set(fn && defaultedStatuses(call, fn)?.values());
+  return found.size === 1 ? [...found][0] : undefined;
+}
+
+/** For each status argument in `fn` that this call leaves to a default: the argument and the default. */
+function defaultedStatuses(call: CallExpression, fn: Node): Map<Node, number> | undefined {
+  const parameters = (fn as unknown as { getParameters(): ParameterDeclaration[] }).getParameters();
+  const args = call.getArguments();
+  if (args.some(a => Node.isSpreadElement(a))) return undefined;
+  const found = new Map<Node, number>();
+  for (const inner of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+    const callee = unwrapExpression(inner.getExpression());
+    if (!Node.isPropertyAccessExpression(callee) || !/^(json|text|html|body|newResponse)$/.test(callee.getName())) continue;
+    const second = inner.getArguments()[1];
+    if (!second || typeof evaluateStatic(second) === 'number') continue;
+    const node = unwrapExpression(second);
+    const status = Node.isIdentifier(node) ? node : propertyOf(node, 'status');
+    if (!status) return undefined;
+    const value = defaultOf(unwrapExpression(status), fn, parameters, args);
+    if (value === undefined) return undefined;
+    found.set(second, value);
+  }
+  return found;
+}
+
+/** The default of the parameter (or destructured name) `node` refers to, when the call gives it no value. */
+function defaultOf(node: Node, fn: Node, parameters: ParameterDeclaration[], args: Node[]): number | undefined {
+  if (!Node.isIdentifier(node)) return undefined;
+  const decl = resolveDeclaration(node);
+  if (!decl || !(Node.isParameterDeclaration(decl) || Node.isBindingElement(decl))) return undefined;
+  const parameter = Node.isBindingElement(decl) ? decl.getParent().getParent() : decl;
+  const index = parameters.indexOf(parameter as ParameterDeclaration);
+  if (index < 0) return undefined;
+  const reassigned = fn.getDescendantsOfKind(SyntaxKind.BinaryExpression).some(b => /=$/.test(b.getOperatorToken().getText()) &&
+    !/^[=!<>]=/.test(b.getOperatorToken().getText()) && b.getLeft().getText() === node.getText());
+  if (reassigned) return undefined;
+  const arg = args[index] && unwrapExpression(args[index]);
+  if (arg && arg.getText() !== 'undefined') {
+    // Only an object written at the call shows that it leaves the name out
+    if (!Node.isBindingElement(decl) || !Node.isObjectLiteralExpression(arg)) return undefined;
+    const name = decl.getPropertyNameNode()?.getText() ?? decl.getName();
+    if (arg.getProperties().some(p => Node.isSpreadAssignment(p) || getPropertyName(p) === name)) return undefined;
+  }
+  const value = evaluateStatic(decl.getInitializer());
+  return typeof value === 'number' ? value : undefined;
 }
 
 function typedResponsesOf(
@@ -422,11 +478,12 @@ function typedResponsesOf(
       // A wide status type (`status: ContentfulStatusCode`): use a status literal passed to this call, else the
       // statuses written in the helper's body, else 200
       statuses = passed.length ? [passed[0]] : bodyStatuses() ?? [200];
-    } else if (statuses.length > 1) {
+    }
+    if (statuses.length > 1) {
       // A small union (`status: 400 | 404 | 409`, `SuccessStatusCode`): the helper can send any of them, but this
       // call passes one
-      const hit = passed.find(p => statuses!.includes(p));
-      if (hit !== undefined) statuses = [hit];
+      const hit = passed.find(p => statuses!.includes(p)) ?? defaultStatus(call);
+      if (hit !== undefined && statuses.includes(hit)) statuses = [hit];
     }
     const format = literalValuesOfType(member.getProperty('_format')!.getTypeAtLocation(call))?.[0];
     const dataType = sentType(member) ?? member.getProperty('_data')?.getTypeAtLocation(call);

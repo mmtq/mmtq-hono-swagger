@@ -31,6 +31,8 @@ export interface IRRoute {
   inferredParameters?: IRParameter[];
   /** A form body read without a validator. Used when there is no `requestBody`. */
   inferredForm?: IRFormBody;
+  /** A JSON body the handler parses with a schema itself. A validator wins. */
+  inferredJson?: IRJsonBody;
   /** Request body stated in JSDoc (`@body`, `@formFile`). Wins over everything else. */
   declaredBody?: IRDeclaredBody;
   responses: IRResponse[];
@@ -61,6 +63,15 @@ export interface IRFormField {
   name: string;
   required: boolean;
   schema: any;
+}
+
+export interface IRJsonBody {
+  /** Schemas the whole body is parsed with */
+  schemas: any[];
+  /** Schemas only some requests are parsed with */
+  alternatives?: any[];
+  /** Does every request have to send a body? */
+  required: boolean;
 }
 
 export interface IRFormBody {

@@ -175,11 +175,15 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
     }
 
     const validated = route.requestBody || route.querySchema || route.headerSchema || route.paramSchema || route.cookieSchema;
-    if (validated && !route.validationHandled && config.validationErrorResponse !== false && !operation.responses['400']) {
-      operation.responses['400'] = {
-        description: 'Bad Request (validation error)',
-        content: { 'application/json': { schema: (config.validationErrorResponse ?? (config.zodMajor && config.zodMajor >= 4 ? ZOD4_VALIDATION_ERROR_SCHEMA : DEFAULT_VALIDATION_ERROR_SCHEMA)) as any } }
-      };
+    if (validated && !route.validationHandled && config.validationErrorResponse !== false) {
+      const schema: any = config.validationErrorResponse ?? (config.zodMajor && config.zodMajor >= 4 ? ZOD4_VALIDATION_ERROR_SCHEMA : DEFAULT_VALIDATION_ERROR_SCHEMA);
+      const own = operation.responses['400'] as OpenAPIV3.ResponseObject | undefined;
+      // A 400 stated by hand (`@response`, `typed()`) is left as written
+      if (!own) {
+        operation.responses['400'] = { description: 'Bad Request (validation error)', content: { 'application/json': { schema } } };
+      } else if (route.responses.every(r => String(r.statusCode) !== '400' || r.source === 'inferred')) {
+        addValidationError(own, schema);
+      }
     }
 
     const effectiveSecurity = operation.security ?? doc.security;
@@ -233,6 +237,12 @@ function buildRequestBody(route: IRRoute, doc: OpenAPIV3.Document): OpenAPIV3.Re
     };
   }
   if (validated !== undefined && route.requestBodyType !== 'form') return { required: true, content: { 'application/json': { schema: validated } } };
+
+  if (validated === undefined && route.inferredJson) {
+    const { schemas, alternatives, required } = route.inferredJson;
+    const body = schemas.length === 1 && !alternatives?.length ? schemas[0] : inferredFormSchema({ schemas, alternatives, fields: [] }, doc);
+    return { required, content: { 'application/json': { schema: body } } };
+  }
 
   const schema = validated ?? (route.inferredForm && inferredFormSchema(route.inferredForm, doc));
   if (schema === undefined) return undefined;
@@ -288,6 +298,14 @@ function formSchema(schemas: any[], fields: IRFormField[], doc: OpenAPIV3.Docume
 // Responses
 // ---------------------------------------------------------------------------
 
+/** The validator answers 400 too, next to the ones the route sends or throws itself. */
+function addValidationError(response: OpenAPIV3.ResponseObject, schema: any): void {
+  response.description = response.description === HTTP_STATUS_TEXT['400'] ? 'Bad Request' : `${response.description}; Validation error`;
+  const content = (response.content ??= {});
+  const own = content['application/json']?.schema;
+  content['application/json'] = { schema: own ? eitherSchema(own, schema) : schema };
+}
+
 const SOURCE_PRIORITY: Record<string, number> = { typed: 3, jsdoc: 2, inferred: 1 };
 
 function buildResponses(responses: IRResponse[], doc: OpenAPIV3.Document): Record<string, OpenAPIV3.ResponseObject> {
@@ -304,9 +322,11 @@ function buildResponses(responses: IRResponse[], doc: OpenAPIV3.Document): Recor
     const best = Math.max(0, ...withSchema.map(e => SOURCE_PRIORITY[e.source ?? 'typed'] ?? 3));
     const chosen = withSchema.filter(e => (SOURCE_PRIORITY[e.source ?? 'typed'] ?? 3) === best);
 
+    // Several causes (two errors thrown with the same status) are all named
+    const causes = [...new Set(entries.flatMap(e => (e.description && e.description !== 'Successful response' ? [e.description] : [])))];
     const description =
       entries.find(e => e.source === 'jsdoc' && e.description)?.description ??
-      entries.find(e => e.description && e.description !== 'Successful response')?.description ??
+      (causes.length ? causes.join('; ') : undefined) ??
       HTTP_STATUS_TEXT[status.toUpperCase()] ??
       'Response';
 

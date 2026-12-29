@@ -160,11 +160,11 @@ describe('form edge cases', () => {
     expect(form('/mixed')).toEqual({ type: 'object', properties: { title: { type: 'string' }, file: FILE }, required: ['title', 'file'] });
   });
 
-  it('reads the schema a form is parsed with; a validator wins', () => {
+  it('reads the schema a form or a JSON body is parsed with; a validator wins', () => {
     expect(form('/schema')).toEqual({ $ref: '#/components/schemas/Upload' });
     expect(form('/spread')).toEqual({ $ref: '#/components/schemas/Title' });
     expect(form('/validator')).toEqual({ $ref: '#/components/schemas/Title' });
-    expect((doc.paths['/json']!.post as any).requestBody).toBeUndefined();
+    expect((doc.paths['/json']!.post as any).requestBody.content['application/json'].schema).toEqual({ $ref: '#/components/schemas/Title' });
   });
 
   it('leaves @file alone: it is the standard tag for a file overview', () => {

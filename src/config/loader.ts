@@ -50,7 +50,8 @@ export async function loadConfig(cwd: string = process.cwd(), configPath?: strin
     if (file.endsWith('.json')) {
       raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
     } else {
-      const jiti = createJiti(file, { interopDefault: true, cache: false, requireCache: false, esmResolve: true });
+      // Not `interopDefault`: it replaces a package by its default export, so `import { z } from 'zod'` gets undefined
+      const jiti = createJiti(file, { interopDefault: false, cache: false, requireCache: false, esmResolve: true });
       const mod: any = jiti(file);
       raw = mod && typeof mod === 'object' && 'default' in mod ? mod.default : mod;
     }

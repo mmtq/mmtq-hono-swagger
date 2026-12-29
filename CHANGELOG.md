@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0
+
+The generated document changes for apps that use the patterns below.
+
+### Added
+- A JSON body parsed with a schema (`schema.parse(await c.req.json())`, `safeParse`, or through a variable) is documented as the request body.
+
+### Fixed
+- A response helper with a default status (`code = 200`) documents that status when the call leaves it out, not every status the helper accepts.
+- Schemas destructured from a function that returns fields (`const { page, limit } = listQueryFields()`) keep their constraints and defaults.
+- A config that imports source files using named imports such as `import { z } from 'zod'` loads; it failed with `Cannot read properties of undefined`.
+- A status with several causes names every message, not only the first. A validated route that also answers 400 itself keeps the validation error.
+
 ## 1.1.0
 
 The generated document changes for apps that use the patterns below: more parameters and request bodies, and more exact response schemas. Clients generated from it may change too.
