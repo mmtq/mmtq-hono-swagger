@@ -26,7 +26,7 @@ import {
 import type { Frame } from './frame';
 import { endsRequest, failedCheckEndsRequest, failureIsCaught, isConditional, isSkipped } from './rejection';
 import type { StateOf } from './rejection';
-import type { IRFormBody, IRParameter } from '../../core/ir';
+import type { IRFormBody, IRJsonBody, IRParameter } from '../../core/ir';
 
 /** Inputs a handler reads from the context itself, instead of through `zValidator`. */
 export interface HandlerInputs {
@@ -35,13 +35,16 @@ export interface HandlerInputs {
   form?: IRFormBody;
   /** The handler also reads a JSON body, so a form is only one of the bodies it accepts. */
   readsJson?: boolean;
+  /** The JSON body, when it is parsed with a schema. */
+  json?: IRJsonBody;
 }
 
 type Location = 'query' | 'path' | 'header';
 /** One value, read by name */
 interface ValueSource { kind: 'value'; in: Location | 'form'; name: string; fallback: boolean }
 /** Every value of a location: `c.req.query()`, `await c.req.parseBody()`; `without` are the ones taken out by `{ file, ...rest }` */
-interface WholeSource { kind: 'whole'; in: Location | 'form'; without?: string[] }
+/** `optional`: a missing or unreadable body is replaced, as in `c.req.json().catch(() => ({}))` */
+interface WholeSource { kind: 'whole'; in: Location | 'form' | 'json'; without?: string[]; optional?: boolean }
 /** `{ page: c.req.query('page'), ...body }`; a spread has no `key`, and a value from elsewhere has no `source` */
 interface ObjectSource { kind: 'object'; parts: Array<{ key?: string; source?: InputSource }> }
 type InputSource = ValueSource | WholeSource | ObjectSource;
@@ -141,6 +144,10 @@ function document(
     else addParameter(inputs, { in: source.in, ...field });
     return;
   }
+  if (source.kind === 'whole' && source.in === 'json') {
+    documentJson(source, value, check, zod, inputs, { replaced, defaulted });
+    return;
+  }
   // Only an object can describe the fields; other data derived from an upload (parsed rows) is not the form itself
   const fields = objectFields(value.schema, zod);
   if (!fields) return;
@@ -148,9 +155,10 @@ function document(
   const field = (name: string) => ({ schema: fields.properties[name], required: enforced && fields.required.includes(name) && !defaulted.includes(name) });
   if (source.kind === 'whole') {
     const without = [...replaced, ...(source.without ?? [])];
+    const location = source.in as Location | 'form';
     const names = Object.keys(fields.properties).filter(name => !without.includes(name));
-    if (source.in !== 'form') {
-      for (const name of names) addParameter(inputs, { in: source.in, name, ...field(name) });
+    if (location !== 'form') {
+      for (const name of names) addParameter(inputs, { in: location, name, ...field(name) });
       return;
     }
     const required = names.filter(name => field(name).required);
@@ -176,6 +184,33 @@ function document(
       document(part.source, field(part.key), check, zod, inputs);
     }
   });
+}
+
+/** The body parsed as a whole: the schema itself, without the fields the handler sets. */
+function documentJson(
+  source: WholeSource,
+  value: { schema: any; required: boolean },
+  { enforced, conditional }: Check,
+  zod: ZodExtractContext,
+  inputs: HandlerInputs,
+  { replaced, defaulted }: Overrides
+): void {
+  const without = [...replaced, ...(source.without ?? [])];
+  let schema = value.schema;
+  const fields = !enforced || without.length || defaulted.length ? objectFields(value.schema, zod) : undefined;
+  if (fields) {
+    const names = Object.keys(fields.properties).filter(name => !without.includes(name));
+    const required = enforced ? names.filter(name => fields.required.includes(name) && !defaulted.includes(name)) : [];
+    schema = {
+      type: 'object',
+      properties: Object.fromEntries(names.map(name => [name, fields.properties[name]])),
+      ...(required.length ? { required } : {})
+    };
+  }
+  const body = (inputs.json ??= { schemas: [], required: false });
+  if (conditional) (body.alternatives ??= []).push(schema);
+  else body.schemas.push(schema);
+  body.required ||= value.required && !source.optional && !conditional;
 }
 
 function addParameter(inputs: HandlerInputs, parameter: IRParameter): void {
@@ -216,9 +251,14 @@ function sourceOf(raw: Node, frame: Frame, depth = 0): InputSource | undefined {
       return name === undefined ? undefined : { kind: 'value', in: REQUEST_READERS[reader], name, fallback: false };
     }
     if (reader === 'parseBody') return { kind: 'whole', in: 'form' };
+    if (reader === 'json') return { kind: 'whole', in: 'json' };
     const field = formField(node, frame);
     if (field) return { kind: 'value', in: 'form', name: field, fallback: false };
     const callee = unwrapExpression(node.getExpression());
+    if (Node.isPropertyAccessExpression(callee) && callee.getName() === 'catch') {
+      const read = sourceOf(callee.getExpression(), frame, depth + 1);
+      return read?.kind === 'whole' && read.in === 'json' ? { ...read, optional: true } : undefined;
+    }
     const [first] = node.getArguments();
     if (callee.getText() === 'Object.fromEntries' && first && isFormData(entriesReceiver(first), frame)) return { kind: 'whole', in: 'form' };
     return undefined;
@@ -251,7 +291,7 @@ function sourceOf(raw: Node, frame: Frame, depth = 0): InputSource | undefined {
         return comesFromFormHelper(node, frame) ? { kind: 'whole', in: 'form' } : undefined;
       }
       const whole = value && Node.isCallExpression(unwrapAwait(value)) ? sourceOf(value, frame, depth + 1) : undefined;
-      if (whole?.kind === 'whole' && whole.in !== 'form') return { kind: 'value', in: whole.in, name: boundName(decl), fallback: !!decl.getInitializer() };
+      if (whole?.kind === 'whole' && whole.in !== 'form' && whole.in !== 'json') return { kind: 'value', in: whole.in, name: boundName(decl), fallback: !!decl.getInitializer() };
       return comesFromFormHelper(node, frame) ? { kind: 'whole', in: 'form' } : undefined;
     }
   }

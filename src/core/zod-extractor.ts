@@ -195,6 +195,8 @@ class Converter {
     if (Node.isParameterDeclaration(decl) || Node.isBindingElement(decl)) {
       const bound = this.bindings.get(nodeKey(decl));
       if (bound) return bound instanceof Node ? this.convert(bound) : clone(bound);
+      const field = this.destructured(decl);
+      if (field) return field;
       const init = decl.getInitializer();
       if (init) return this.convert(init);
       return this.fromType(node, `Schema "${node.getText()}" is a function parameter and cannot be resolved statically`);
@@ -252,6 +254,25 @@ class Converter {
     this.stack.add(key);
     try {
       return compute();
+    } finally {
+      this.stack.delete(key);
+    }
+  }
+
+  /** `page` in `const { page } = listQueryFields()`: the field of the shape it is taken from. */
+  private destructured(element: Node): Converted | undefined {
+    if (!Node.isBindingElement(element) || element.getDotDotDotToken()) return undefined;
+    const variable = element.getParent().getParent();
+    const value = Node.isVariableDeclaration(variable) ? variable.getInitializer() : undefined;
+    if (!value) return undefined;
+    const key = `destructured:${nodeKey(element)}`;
+    if (this.stack.has(key)) return undefined;
+    this.stack.add(key);
+    try {
+      const name = element.getPropertyNameNode()?.getText().replace(/^['"]|['"]$/g, '') ?? element.getName();
+      const shape = this.shape(value);
+      if (!(name in shape.properties)) return undefined;
+      return { schema: clone(shape.properties[name]), optional: !shape.required.includes(name) };
     } finally {
       this.stack.delete(key);
     }

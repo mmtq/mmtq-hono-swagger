@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { Node, ts } from 'ts-morph';
 import type { CallExpression, Project, SourceFile } from 'ts-morph';
-import type { Diagnostic, IRDeclaredBody, IRFormBody, IRResponse, IRRoute, IRSchema, SecurityRequirement, ValidationResult } from '../../core/ir';
+import type { Diagnostic, IRDeclaredBody, IRFormBody, IRJsonBody, IRResponse, IRRoute, IRSchema, SecurityRequirement, ValidationResult } from '../../core/ir';
 import { extractJSDocHints, extractRouterHints } from '../../core/jsdoc-parser';
 import type { JSDocHints } from '../../core/jsdoc-parser';
 import { SchemaRegistry, extractZodSchemaWithMeta } from '../../core/zod-extractor';
@@ -677,6 +677,7 @@ class HonoRouteExtractor {
           validationHandled: analysis.validationHandled,
           inferredParameters: analysis.inputs?.flatMap(i => i.parameters),
           inferredForm: hasBody(item.method) ? this.mergeForms(analysis.inputs) : undefined,
+          inferredJson: hasBody(item.method) ? this.mergeJson(analysis.inputs) : undefined,
           declaredBody: hasBody(item.method) ? declaredBody : undefined
         };
         for (const validator of analysis.validators) {
@@ -725,6 +726,18 @@ class HonoRouteExtractor {
     const forms = (inputs ?? []).flatMap(i => (i.readsJson ? [] : i.form ?? []));
     if (!forms.length) return undefined;
     return { schemas: forms.flatMap(f => f.schemas), alternatives: forms.flatMap(f => f.alternatives ?? []), fields: forms.flatMap(f => f.fields) };
+  }
+
+  private mergeJson(inputs: HandlerAnalysis['inputs']): IRJsonBody | undefined {
+    // Next to a form, JSON is only one of the bodies the route accepts
+    if (inputs?.some(i => i.form)) return undefined;
+    const bodies = (inputs ?? []).flatMap(i => i.json ?? []);
+    if (!bodies.length) return undefined;
+    return {
+      schemas: bodies.flatMap(b => b.schemas),
+      alternatives: bodies.flatMap(b => b.alternatives ?? []),
+      required: bodies.some(b => b.required)
+    };
   }
 
   private reportUnknownForm(call: CallExpression, analysis: HandlerAnalysis): void {
