@@ -1,6 +1,6 @@
 import { Node, SyntaxKind } from 'ts-morph';
-import type { CallExpression, Type } from 'ts-morph';
-import { extractZodSchemaWithMeta } from '../../core/zod-extractor';
+import type { BindingElement, CallExpression, PropertyAccessExpression, Type } from 'ts-morph';
+import { extractZodSchemaWithMeta, objectFields } from '../../core/zod-extractor';
 import type { ZodExtractContext } from '../../core/zod-extractor';
 import {
   unwrapExpression,
@@ -29,12 +29,21 @@ interface Frame {
   ctxKey: string;
   args: Node[];
   caller?: Frame;
+  /** The call in `caller` that leads here */
+  call?: Node;
 }
 
-type InputSource = { in: 'query' | 'path' | 'header' | 'form'; name: string; fallback: boolean } | { in: 'whole-form' };
+type Location = 'query' | 'path' | 'header';
+/** One value, read by name */
+interface ValueSource { kind: 'value'; in: Location | 'form'; name: string; fallback: boolean }
+/** Every value of a location: `c.req.query()`, `await c.req.parseBody()` */
+interface WholeSource { kind: 'whole'; in: Location | 'form' }
+/** `{ page: c.req.query('page'), ...body }`; a spread has no `key` */
+interface ObjectSource { kind: 'object'; parts: Array<{ key?: string; source: InputSource }> }
+type InputSource = ValueSource | WholeSource | ObjectSource;
 
 const PARSE_METHODS = new Set(['parse', 'parseAsync', 'safeParse', 'safeParseAsync']);
-const REQUEST_READERS: Record<string, 'query' | 'path' | 'header'> = { query: 'query', param: 'path', header: 'header' };
+const REQUEST_READERS: Record<string, Location> = { query: 'query', queries: 'query', param: 'path', header: 'header' };
 const FORM_READERS = new Set(['formData', 'parseBody']);
 const MAX_DEPTH = 3;
 
@@ -42,6 +51,7 @@ const MAX_DEPTH = 3;
  * Finds inputs that are read from the context and checked with Zod, in the handler and in the helpers it passes the
  * context to (up to three calls deep):
  *   - `schema.parse(c.req.query('x'))`, also `param` and `header`, `safeParse`, and a variable holding the value
+ *   - `schema.parse(c.req.query())` and `schema.parse({ x: c.req.query('x') })`: every field of the schema
  *   - form bodies (`c.req.formData()`, `c.req.parseBody()`): the files read by name, and the schema the fields are parsed with
  * An input that is read without a schema is not documented.
  */
@@ -79,20 +89,34 @@ function readParsed(call: CallExpression, frame: Frame, zod: ZodExtractContext, 
   if (isParameter(schemaNode)) return;
 
   const { schema, optional } = extractZodSchemaWithMeta(schemaNode, zod);
-  if (source.in === 'whole-form') {
-    // Only an object can describe the fields; other data derived from the upload (parsed rows) is not the form itself
-    const target = zod.registry ? zod.registry.deref(schema) : schema;
-    if (target?.type === 'object' || target?.properties || target?.allOf) formOf(inputs).schemas.push(schema);
+  const enforced = (!callee.getName().startsWith('safe') || failedCheckEndsRequest(call, frame)) && !failureIsCaught(call, frame);
+  document(source, { schema, required: !optional && enforced }, enforced, zod, inputs);
+}
+
+function document(source: InputSource, value: { schema: any; required: boolean }, enforced: boolean, zod: ZodExtractContext, inputs: HandlerInputs): void {
+  if (source.kind === 'value') {
+    const field = { name: source.name, required: value.required && !source.fallback, schema: value.schema };
+    if (source.in === 'form') formOf(inputs).fields.push(field);
+    else addParameter(inputs, { in: source.in, ...field });
     return;
   }
-
-  const enforced = !callee.getName().startsWith('safe') || failedCheckEndsRequest(call, frame);
-  const required = !optional && !source.fallback && enforced;
-  if (source.in === 'form') {
-    formOf(inputs).fields.push({ name: source.name, required, schema });
-  } else if (!inputs.parameters.some(p => p.in === source.in && p.name === source.name)) {
-    inputs.parameters.push({ in: source.in, name: source.name, required, schema });
+  // Only an object can describe the fields; other data derived from an upload (parsed rows) is not the form itself
+  const fields = objectFields(value.schema, zod);
+  if (!fields) return;
+  const field = (name: string) => ({ schema: fields.properties[name], required: enforced && fields.required.includes(name) });
+  if (source.kind === 'whole') {
+    if (source.in === 'form') formOf(inputs).schemas.push(value.schema);
+    else for (const name of Object.keys(fields.properties)) addParameter(inputs, { in: source.in, name, ...field(name) });
+    return;
   }
+  for (const part of source.parts) {
+    if (part.key === undefined) document(part.source, value, enforced, zod, inputs);
+    else if (part.key in fields.properties) document(part.source, field(part.key), enforced, zod, inputs);
+  }
+}
+
+function addParameter(inputs: HandlerInputs, parameter: IRParameter): void {
+  if (!inputs.parameters.some(p => p.in === parameter.in && p.name === parameter.name)) inputs.parameters.push(parameter);
 }
 
 /** Where a value comes from: `c.req.query('x')`, `form.get('x')`, a whole form, or a variable holding one of those. */
@@ -105,29 +129,42 @@ function sourceOf(raw: Node, frame: Frame, depth = 0): InputSource | undefined {
     const operator = node.getOperatorToken().getKind();
     if (operator !== SyntaxKind.QuestionQuestionToken && operator !== SyntaxKind.BarBarToken) return undefined;
     const source = sourceOf(node.getLeft(), frame, depth + 1);
-    return source && source.in !== 'whole-form' ? { ...source, fallback: hasValue(node.getRight()) || source.fallback } : source;
+    return source?.kind === 'value' ? { ...source, fallback: hasValue(node.getRight()) || source.fallback } : source;
+  }
+
+  if (Node.isObjectLiteralExpression(node)) {
+    const parts: ObjectSource['parts'] = [];
+    for (const prop of node.getProperties()) {
+      const value = Node.isSpreadAssignment(prop) ? prop.getExpression()
+        : Node.isPropertyAssignment(prop) ? prop.getInitializer()
+        : Node.isShorthandPropertyAssignment(prop) ? prop.getNameNode() : undefined;
+      const source = value && sourceOf(value, frame, depth + 1);
+      if (source) parts.push({ key: Node.isSpreadAssignment(prop) ? undefined : getPropertyName(prop), source });
+    }
+    return parts.length ? { kind: 'object', parts } : undefined;
   }
 
   if (Node.isCallExpression(node)) {
     const reader = requestMethod(node, frame);
     if (reader && REQUEST_READERS[reader]) {
+      if (!node.getArguments().length) return reader === 'queries' ? undefined : { kind: 'whole', in: REQUEST_READERS[reader] };
       const name = nameArgument(node, frame);
-      return name === undefined ? undefined : { in: REQUEST_READERS[reader], name, fallback: false };
+      return name === undefined ? undefined : { kind: 'value', in: REQUEST_READERS[reader], name, fallback: false };
     }
-    if (reader === 'parseBody') return { in: 'whole-form' };
+    if (reader === 'parseBody') return { kind: 'whole', in: 'form' };
     const field = formField(node, frame);
-    if (field) return { in: 'form', name: field, fallback: false };
+    if (field) return { kind: 'value', in: 'form', name: field, fallback: false };
     const callee = unwrapExpression(node.getExpression());
     const [first] = node.getArguments();
-    if (callee.getText() === 'Object.fromEntries' && first && isFormData(first)) return { in: 'whole-form' };
+    if (callee.getText() === 'Object.fromEntries' && first && isFormData(first)) return { kind: 'whole', in: 'form' };
     return undefined;
   }
 
   if (Node.isPropertyAccessExpression(node) || Node.isElementAccessExpression(node)) {
     const field = formField(node, frame);
-    if (field) return { in: 'form', name: field, fallback: false };
+    if (field) return { kind: 'value', in: 'form', name: field, fallback: false };
     // `upload.fields`, where `upload` is what a helper that reads the form returned
-    return Node.isPropertyAccessExpression(node) && comesFromFormHelper(node.getExpression(), frame) ? { in: 'whole-form' } : undefined;
+    return Node.isPropertyAccessExpression(node) && comesFromFormHelper(node.getExpression(), frame) ? { kind: 'whole', in: 'form' } : undefined;
   }
 
   if (Node.isIdentifier(node)) {
@@ -135,12 +172,16 @@ function sourceOf(raw: Node, frame: Frame, depth = 0): InputSource | undefined {
     if (decl && Node.isVariableDeclaration(decl)) {
       const value = decl.getInitializer();
       if (!value) return undefined;
-      return sourceOf(value, frame, depth + 1) ?? (comesFromFormHelper(node, frame) ? { in: 'whole-form' } : undefined);
+      return sourceOf(value, frame, depth + 1) ?? (comesFromFormHelper(node, frame) ? { kind: 'whole', in: 'form' } : undefined);
     }
     if (decl && Node.isBindingElement(decl)) {
       const field = formField(decl, frame);
-      if (field) return { in: 'form', name: field, fallback: false };
-      return comesFromFormHelper(node, frame) ? { in: 'whole-form' } : undefined;
+      if (field) return { kind: 'value', in: 'form', name: field, fallback: false };
+      // `const { page } = c.req.query()`
+      const value = initializerOf(decl);
+      const whole = value && Node.isCallExpression(unwrapAwait(value)) ? sourceOf(value, frame, depth + 1) : undefined;
+      if (whole?.kind === 'whole' && whole.in !== 'form') return { kind: 'value', in: whole.in, name: boundName(decl), fallback: !!decl.getInitializer() };
+      return comesFromFormHelper(node, frame) ? { kind: 'whole', in: 'form' } : undefined;
     }
   }
   return undefined;
@@ -178,9 +219,11 @@ function formOf(inputs: HandlerInputs): IRFormBody {
 
 /** A form entry that is used as a file, e.g. `const file = form.get('file'); if (!(file instanceof File)) throw ...` */
 function readFile(call: CallExpression, frame: Frame, inputs: HandlerInputs): void {
+  const many = entryMethod(call) === 'getAll';
   const add = (name: string, required: boolean) => {
     const { fields } = formOf(inputs);
-    if (!fields.some(f => f.name === name)) fields.push({ name, required, schema: { type: 'string', format: 'binary' } });
+    const file = { type: 'string', format: 'binary' };
+    if (!fields.some(f => f.name === name)) fields.push({ name, required, schema: many ? { type: 'array', items: file } : file });
   };
   const consider = (read: Node) => {
     const name = formField(read, frame);
@@ -222,7 +265,7 @@ function formField(node: Node, frame: Frame): string | undefined {
   if (Node.isBindingElement(node)) {
     const decl = node.getParent().getParent();
     if (!Node.isVariableDeclaration(decl) || !isParsedBody(decl.getInitializer(), frame)) return undefined;
-    return node.getPropertyNameNode()?.getText().replace(/^['"]|['"]$/g, '') ?? node.getName();
+    return boundName(node);
   }
   if (Node.isPropertyAccessExpression(node) || Node.isElementAccessExpression(node)) {
     const value = initializerOf(resolveDeclarationOf(node.getExpression())) ?? node.getExpression();
@@ -230,6 +273,11 @@ function formField(node: Node, frame: Frame): string | undefined {
     return Node.isPropertyAccessExpression(node) ? node.getName() : evaluateStaticString(node.getArgumentExpression(), parameterArguments(frame));
   }
   return undefined;
+}
+
+/** `x` in `{ x }`, `{ x: renamed }` and `{ 'x': renamed }`. */
+function boundName(element: BindingElement): string {
+  return element.getPropertyNameNode()?.getText().replace(/^['"]|['"]$/g, '') ?? element.getName();
 }
 
 function isParsedBody(value: Node | undefined, frame: Frame): boolean {
@@ -242,10 +290,14 @@ function isFormRead(call: CallExpression, frame: Frame): boolean {
   return !!method && FORM_READERS.has(method);
 }
 
-/** `form.get('x')` on a FormData that was received (not one built with `new FormData()` to send elsewhere). */
+/** `form.get('x')` or `form.getAll('x')` on a FormData that was received (not one built with `new FormData()` to send elsewhere). */
 function isFormEntryCall(call: CallExpression): boolean {
+  return entryMethod(call) !== undefined && isFormData((unwrapExpression(call.getExpression()) as PropertyAccessExpression).getExpression());
+}
+
+function entryMethod(call: CallExpression): string | undefined {
   const callee = unwrapExpression(call.getExpression());
-  return Node.isPropertyAccessExpression(callee) && callee.getName() === 'get' && isFormData(callee.getExpression());
+  return Node.isPropertyAccessExpression(callee) && /^get(All)?$/.test(callee.getName()) ? callee.getName() : undefined;
 }
 
 function isFormData(raw: Node): boolean {
@@ -275,7 +327,8 @@ function typeNames(node: Node): string[] {
   try {
     const type: Type = node.getType();
     const members = (type.isUnion() ? type.getUnionTypes() : [type]).filter(t => !t.isNull() && !t.isUndefined());
-    return members.map(t => t.getSymbol()?.getName() ?? '');
+    // A list counts as what it holds: `form.getAll('files') as File[]`
+    return members.map(t => (t.getArrayElementType() ?? t).getSymbol()?.getName() ?? '');
   } catch {
     return [];
   }
@@ -292,25 +345,36 @@ function failedCheckEndsRequest(call: CallExpression, frame: Frame): boolean {
   const decl = holder.getParent();
   if (!decl || !Node.isVariableDeclaration(decl)) return false;
   const nameNode = decl.getNameNode();
-  if (Node.isObjectBindingPattern(nameNode)) {
-    const success = nameNode.getElements().find(e => (e.getPropertyNameNode()?.getText() ?? e.getName()) === 'success');
-    return !!success && failureEndsRequest(frame, n => Node.isIdentifier(n) && resolveDeclaration(n) === success, decl);
+  /** `result.success`, or `success` in `const { success, error } = ...` */
+  const part = (name: string): ((node: Node) => boolean) => {
+    if (Node.isObjectBindingPattern(nameNode)) {
+      const element = nameNode.getElements().find(e => boundName(e) === name);
+      return node => !!element && Node.isIdentifier(node) && resolveDeclaration(node) === element;
+    }
+    return node => Node.isPropertyAccessExpression(node) && node.getName() === name && resolveDeclaration(node.getExpression()) === decl;
+  };
+  return failureEndsRequest(frame, part('success'), decl, part('error'));
+}
+
+/** `try { schema.parse(...) } catch { fallback }`, here or around the call to a helper: a bad value is accepted. */
+function failureIsCaught(call: Node, frame: Frame): boolean {
+  for (let node: Node | undefined = call; node && node !== frame.fn; node = node.getParent()) {
+    const parent = node.getParent();
+    if (!Node.isTryStatement(parent) || parent.getTryBlock() !== node) continue;
+    const handler = parent.getCatchClause()?.getBlock();
+    if (handler) return !fails(handler, frame, true);
   }
-  return failureEndsRequest(
-    frame,
-    n => Node.isPropertyAccessExpression(n) && n.getName() === 'success' && resolveDeclaration(n.getExpression()) === decl,
-    decl
-  );
+  return !!frame.caller && !!frame.call && failureIsCaught(frame.call, frame.caller);
 }
 
 /** Looks for `if (!ok) throw ...`, `if (!ok) return c.json(..., 400)`, or `if (ok) return x; throw ...`. */
-function failureEndsRequest(frame: Frame, isTarget: (node: Node) => boolean, after: Node): boolean {
+function failureEndsRequest(frame: Frame, isTarget: (node: Node) => boolean, after: Node, isError: (node: Node) => boolean = () => false): boolean {
   for (const statement of frame.fn.getDescendantsOfKind(SyntaxKind.IfStatement)) {
     if (statement.getStart() < after.getEnd()) continue;
     const condition = statement.getExpression();
-    if (rejects(condition, isTarget)) {
+    if (rejects(condition, isTarget) || accepts(condition, isError)) {
       if (fails(statement.getThenStatement(), frame, true)) return true;
-    } else if (accepts(condition, isTarget)) {
+    } else if (accepts(condition, isTarget) || rejects(condition, isError)) {
       const otherwise = statement.getElseStatement();
       if (otherwise && fails(otherwise, frame, true)) return true;
       // What follows the `if` only runs for a bad value when the `if` itself returned
@@ -375,9 +439,9 @@ function own(statement: Node, frame: Frame): Node[] {
 // Context, helpers and arguments
 // ---------------------------------------------------------------------------
 
-function frameOf(fn: Node, ctxIndex: number, args: Node[], caller?: Frame): Frame | undefined {
+function frameOf(fn: Node, ctxIndex: number, args: Node[], caller?: Frame, call?: Node): Frame | undefined {
   const ctx = (fn as { getParameters?(): Node[] }).getParameters?.()[ctxIndex];
-  return ctx ? { fn, ctxKey: nodeKey(ctx), args, caller } : undefined;
+  return ctx ? { fn, ctxKey: nodeKey(ctx), args, caller, call } : undefined;
 }
 
 /** The frame of a user function that receives the context: `parseCampusId(c)`. Undefined for recursion. */
@@ -387,7 +451,7 @@ function helperFrame(call: CallExpression, frame: Frame): Frame | undefined {
   const fn = ctxIndex >= 0 ? resolveFunction(call.getExpression()) : undefined;
   if (!fn) return undefined;
   for (let f: Frame | undefined = frame; f; f = f.caller) if (f.fn === fn) return undefined;
-  return frameOf(fn, ctxIndex, args, frame);
+  return frameOf(fn, ctxIndex, args, frame, call);
 }
 
 function isContext(expr: Node, frame: Frame): boolean {

@@ -293,7 +293,9 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
         break;
       case 'newResponse':
         for (const status of statusesOf(args[1]) ?? [200]) {
-          responses.push({ statusCode: status, source: 'inferred' });
+          const contentType = contentTypeOf(call);
+          const schema = contentType && args[0]?.getKind() !== SyntaxKind.NullKeyword ? { jsonSchema: contentTypeSchema(contentType), isAnonymous: true } : undefined;
+          responses.push({ statusCode: status, schema, contentType: schema && contentType, source: 'inferred' });
         }
         break;
       default:

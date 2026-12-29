@@ -328,7 +328,7 @@ function evaluate(raw: Node, depth: number, argumentOf?: ArgumentLookup): EvalRe
       }
     } else {
       const decl = resolveDeclaration(node);
-      if (decl && Node.isParameterDeclaration(decl)) {
+      if (decl && (Node.isParameterDeclaration(decl) || Node.isBindingElement(decl))) {
         const argument = argumentOf?.(decl);
         if (argument) {
           const value = evaluate(argument, depth + 1, argumentOf);

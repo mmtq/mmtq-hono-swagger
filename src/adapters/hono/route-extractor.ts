@@ -647,7 +647,7 @@ class HonoRouteExtractor {
         if (isDocsHandler(item.raw.handlers)) hints.ignore = true;
         const analysis = hints.ignore ? { validators: [], responses: [] } : analyzeHandlers(item.raw.handlers, this.handlerOptions());
         if (!hints.ignore && hints.responses?.length) analysis.responses.push(...this.jsdocResponses(item.raw.call, hints));
-        const declaredBody = hints.ignore ? undefined : this.jsdocBody(item.raw.call, hints);
+        const declaredBody = hints.ignore ? undefined : this.jsdocBody(item.raw.call, hints, item.raw.methods);
         cached = { analysis, hints, declaredBody };
         if (!hints.ignore && !declaredBody) this.reportUnknownForm(item.raw.call, analysis);
         analysisCache.set(item.raw, cached);
@@ -676,8 +676,8 @@ class HonoRouteExtractor {
           unauthorized: this.unauthorizedResponses(item.errorHandlerApp),
           validationHandled: analysis.validationHandled,
           inferredParameters: analysis.inputs?.flatMap(i => i.parameters),
-          inferredForm: this.mergeForms(analysis.inputs),
-          declaredBody
+          inferredForm: hasBody(item.method) ? this.mergeForms(analysis.inputs) : undefined,
+          declaredBody: hasBody(item.method) ? declaredBody : undefined
         };
         for (const validator of analysis.validators) {
           switch (validator.target) {
@@ -736,8 +736,12 @@ class HonoRouteExtractor {
   }
 
   /** The request body stated with `@body` and `@file`. */
-  private jsdocBody(call: CallExpression, hints: JSDocHints): IRDeclaredBody | undefined {
+  private jsdocBody(call: CallExpression, hints: JSDocHints, methods: string[]): IRDeclaredBody | undefined {
     if (!hints.body && !hints.files) return undefined;
+    if (!methods.some(hasBody)) {
+      this.diagnostics.push({ level: 'info', message: '@body and @file were ignored: a GET or HEAD route has no request body', ...describeLocation(call) });
+      return undefined;
+    }
     const files = (hints.files ?? []).map(f => ({
       name: f.name,
       required: f.required,
@@ -810,6 +814,10 @@ function isHonoType(node: Node): boolean | undefined {
   } catch {
     return undefined;
   }
+}
+
+function hasBody(method: string): boolean {
+  return !/^(get|head)$/i.test(method);
 }
 
 /** Two validators for the same target both apply: the request has to satisfy the two schemas. */

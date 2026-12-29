@@ -11,10 +11,10 @@ The generated document changes for apps that use the patterns below: more parame
 - `.meta({ id: 'SessionType' })` sets the component name of a schema.
 
 ### Fixed
-- Fields from a function are no longer dropped: `z.object({ ...listQueryFields(keys) })`, `z.object(fields)`, `.extend(fields())`, and shapes passed to a schema factory. Factory arguments are used in `z.enum(keys)`, `z.literal(x)`, `.min(x)`, `.max(x)` and `.default(x)`.
+- Fields from a function are no longer dropped: `z.object({ ...listQueryFields(keys) })`, `z.object(fields)`, `.extend(fields())`, and shapes passed to a schema factory. Factories can take an options object, and can be used inside themselves (`page(page(Item))`). Factory arguments are used in `z.enum(keys)`, `z.literal(x)`, `.min(x)`, `.max(x)` and `.default(x)`.
 - Bodies sent through a response helper keep their original types: `Date` is `date-time`, and `unknown` is an empty schema instead of a deeply nested one.
 - A property typed as any HTTP status (`code: ContentfulStatusCode`) is an `integer` instead of a list of every status.
-- `c.body()` and `c.text()` document the `Content-Type` they are sent with. In a helper, `c.body()` had no content at all.
+- `c.body()`, `c.text()` and `c.newResponse()` document the `Content-Type` they are sent with. In a helper, `c.body()` had no content at all.
 - Two validators for the same target on one route are both documented; only the last one was.
 
 ### Internal

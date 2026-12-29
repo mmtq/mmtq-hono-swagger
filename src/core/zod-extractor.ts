@@ -178,7 +178,11 @@ class Converter {
       return this.fromType(node, `Could not resolve schema "${truncate(node.getText())}" (is it imported from a file outside the project?)`);
     }
 
-    if (Node.isParameterDeclaration(decl)) {
+    // `options.item` in a factory called with `{ item: User }`
+    const option = Node.isPropertyAccessExpression(node) ? this.argumentFor(node) : node;
+    if (option !== node) return this.convert(option);
+
+    if (Node.isParameterDeclaration(decl) || Node.isBindingElement(decl)) {
       const bound = this.bindings.get(nodeKey(decl));
       if (bound) return bound instanceof Node ? this.convert(bound) : clone(bound);
       const init = decl.getInitializer();
@@ -359,40 +363,79 @@ class Converter {
     if (!returnExpr) {
       return this.fromType(callNode, `Could not find the returned schema of ${truncate(callNode.getText())}`);
     }
-    return this.withArguments(fn, args, () => this.convert(returnExpr)) ?? { schema: {}, optional: false };
+    return this.withArguments(fn, args, callNode, () => this.convert(returnExpr)) ?? { schema: {}, optional: false };
   }
 
-  /** Runs `read` with the parameters of `fn` standing for the arguments it is called with. Undefined when `fn` calls itself. */
-  private withArguments<T>(fn: Node & { getParameters(): ParameterDeclaration[] }, args: Node[], read: () => T): T | undefined {
-    const fnKey = nodeKey(fn);
-    if (this.stack.has(fnKey)) return undefined;
+  /**
+   * Runs `read` with the parameters of `fn` standing for the arguments it is called with. Undefined when this call is
+   * already being read, i.e. the factory calls itself.
+   */
+  private withArguments<T>(fn: Node & { getParameters(): ParameterDeclaration[] }, args: Node[], call: Node, read: () => T): T | undefined {
+    const callKey = `call:${nodeKey(call)}:${call.getEnd()}`;
+    if (this.stack.has(callKey)) return undefined;
 
-    const saved: Array<[string, Node | Converted | undefined]> = [];
+    // Arguments are resolved first: they can refer to the same parameters (`page(page(item))`)
+    const values: Array<[string, Node | Converted | undefined]> = [];
     fn.getParameters().forEach((param, i) => {
-      const key = nodeKey(param);
-      saved.push([key, this.bindings.get(key)]);
       const arg = args[i] ?? param.getInitializer();
-      if (arg) this.bindings.set(key, arg);
-      else this.bindings.delete(key);
+      const pattern = param.getNameNode();
+      if (Node.isObjectBindingPattern(pattern)) {
+        // `({ keys, max = 100 }) => ...`
+        const options = arg && this.argumentFor(arg);
+        for (const element of pattern.getElements()) {
+          const name = element.getPropertyNameNode()?.getText() ?? element.getName();
+          values.push([nodeKey(element), this.valueOf(options && this.optionOf(options, name)) ?? element.getInitializer()]);
+        }
+      } else {
+        values.push([nodeKey(param), this.valueOf(arg)]);
+      }
     });
-    this.stack.add(fnKey);
+
+    const saved = values.map(([key]) => [key, this.bindings.get(key)] as const);
+    const bind = ([key, value]: readonly [string, Node | Converted | undefined]) => {
+      if (value) this.bindings.set(key, value);
+      else this.bindings.delete(key);
+    };
+    values.forEach(bind);
+    this.stack.add(callKey);
     try {
       return read();
     } finally {
-      this.stack.delete(fnKey);
-      for (const [key, prev] of saved) {
-        if (prev) this.bindings.set(key, prev);
-        else this.bindings.delete(key);
-      }
+      this.stack.delete(callKey);
+      saved.forEach(bind);
     }
   }
 
-  /** The argument a factory parameter stands for (`keys` in `z.enum(keys)`), or the node itself. */
+  /** What an argument stands for right now: itself, or the value of the parameter it passes on. */
+  private valueOf(arg: Node | undefined): Node | Converted | undefined {
+    if (!arg) return undefined;
+    const node = this.argumentFor(arg);
+    const decl = Node.isIdentifier(node) ? resolveDeclaration(node) : undefined;
+    return (decl && this.bindings.get(nodeKey(decl))) ?? node;
+  }
+
+  private optionOf(options: Node, name: string): Node | undefined {
+    let object = options;
+    if (Node.isIdentifier(object)) object = unwrapExpression(getValueExpression(resolveDeclaration(object)) ?? object);
+    if (!Node.isObjectLiteralExpression(object)) return undefined;
+    const prop = object.getProperties().find(p => getPropertyName(p) === name);
+    if (prop && Node.isPropertyAssignment(prop)) return prop.getInitializer();
+    return prop && Node.isShorthandPropertyAssignment(prop) ? prop.getNameNode() : undefined;
+  }
+
+  /** The argument a factory parameter stands for (`keys` in `z.enum(keys)`, `options.keys`), or the node itself. */
   private argumentFor(raw: Node): Node {
     let node = unwrapExpression(raw);
-    for (let i = 0; i < 10 && Node.isIdentifier(node); i++) {
-      const decl = resolveDeclaration(node);
-      const bound = decl && Node.isParameterDeclaration(decl) ? this.boundNode(decl) : undefined;
+    for (let i = 0; i < 10; i++) {
+      let bound: Node | undefined;
+      if (Node.isIdentifier(node)) {
+        const decl = resolveDeclaration(node);
+        bound = decl && this.boundNode(decl);
+      } else if (Node.isPropertyAccessExpression(node)) {
+        const receiver = unwrapExpression(node.getExpression());
+        const options = Node.isIdentifier(receiver) ? this.argumentFor(receiver) : receiver;
+        bound = options !== receiver ? this.optionOf(options, node.getName()) : undefined;
+      }
       if (!bound) break;
       node = unwrapExpression(bound);
     }
@@ -769,7 +812,7 @@ class Converter {
     if (!(Node.isArrowFunction(fn) || Node.isFunctionExpression(fn) || Node.isFunctionDeclaration(fn) || Node.isMethodDeclaration(fn))) return undefined;
     const returned = getReturnExpression(fn);
     if (!returned) return undefined;
-    return this.withArguments(fn, call.getArguments(), () => {
+    return this.withArguments(fn, call.getArguments(), call, () => {
       let node = this.argumentFor(returned);
       if (Node.isIdentifier(node)) node = unwrapExpression(getValueExpression(resolveDeclaration(node)) ?? node);
       if (Node.isObjectLiteralExpression(node)) return this.shape(node, depth + 1);
@@ -877,6 +920,11 @@ export function extractZodSchema(node: Node, _typeChecker?: TypeChecker, ctx: Zo
 /** Like extractZodSchema, but also reports whether the schema is optional (`.optional()`, `.default()`). */
 export function extractZodSchemaWithMeta(node: Node, ctx: ZodExtractContext = {}): { schema: any; optional: boolean } {
   return new Converter(ctx).convert(node);
+}
+
+/** The fields of an object schema (also behind a `$ref`), or undefined when it is not an object. */
+export function objectFields(schema: any, ctx: ZodExtractContext): { properties: Record<string, any>; required: string[] } | undefined {
+  return new Converter(ctx).objectOf(schema);
 }
 
 /**

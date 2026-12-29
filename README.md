@@ -109,7 +109,7 @@ Anything that cannot be resolved statically (for example a computed path) is rep
 - `@public`: no authentication, overriding global or middleware security
 - `@response <status> [{SchemaName}] [description]`, e.g. `@response 404 {ErrorSchema} User not found`
 - `@body [content type] [{SchemaName}] [description]`: the request body, `application/json` unless you say otherwise. Replaces what was detected
-- `@file <field name> [description]`: a file in a `multipart/form-data` body; `@file [name]` for an optional one. Can be repeated, with or without `@body`
+- `@file <field name> [description]`: a file in a `multipart/form-data` body; `@file [name]` for an optional one. Can be repeated, with or without `@body`. Both are ignored on `GET` and `HEAD` routes
 - `@deprecated`
 - `@openapi-ignore`: hides the route from the generated documentation
 - `@openapi-override <json>`: deep-merged into the generated operation
@@ -354,8 +354,9 @@ export const parseCampusId = (c: Context) => {
 app.get('/days', (c) => c.json(listDays(parseCampusId(c))));   // required query parameter campusId
 ```
 
-- `c.req.query('x')`, `c.req.param('x')` and `c.req.header('x')` are read, with `parse` or `safeParse`. With `safeParse` the input is required only when a failed result throws or returns an error response.
-- Form bodies read with `c.req.formData()` or `c.req.parseBody()`: entries used as a `File` become file fields, and `schema.parse(fields)` adds the other fields.
+- `c.req.query('x')`, `c.req.queries('x')`, `c.req.param('x')` and `c.req.header('x')` are read, with `parse` or `safeParse`. `Schema.parse(c.req.query())` and `Schema.parse({ page: c.req.query('page') })` document every field.
+- The input is required only when a bad value ends the request: with `safeParse`, when the failed result throws or returns an error response; with `parse`, unless a `try`/`catch` accepts it.
+- Form bodies read with `c.req.formData()` or `c.req.parseBody()`: entries used as a `File` become file fields (`form.getAll('x')` a list of files), and `schema.parse(fields)` adds the other fields.
 - Not documented: a value read without a schema (`c.req.query('x')` alone), and `schema.parse(await c.req.json())`. Use `zValidator`, or `@body`.
 - No 400 is added for these, because your own code decides what a failure answers. An error it throws is documented like any other.
 
@@ -394,7 +395,7 @@ app.onError((err, c) => err instanceof AppError
 - **Status set with `c.status(201)`** before `c.json(...)` is used when it is in the same block as the response and no status is passed to `c.json`. It is read only where `c.json`, `c.text`, `c.html` or `c.body` is called in that same function. For a helper such as `ok(c, data)`, pass the status to the helper instead (`ok(c, data, 201)`): the status the call passes is the one documented.
 - **Middleware responses** (a 403 from a role check, a 429 from a rate limiter) are documented for middleware passed on the route by name (`app.get('/x', requireAdmin, handler)`). For middleware created by a call (`requireRole('admin')`) or applied with `app.use(...)`, add `@response 403 {...}` to the routes it protects.
 - **Validator hooks**: for `zValidator('json', Schema, (result, c) => { if (!result.success) return c.json({...}, 422) })` the hook's responses replace the generic 400.
-- **Other content types**: the `Content-Type` passed to `c.body(csv, 200, { 'Content-Type': 'text/csv' })` or set with `c.header('Content-Type', ...)` is documented, also in helpers. Without one, `c.body()` is `application/octet-stream`.
+- **Other content types**: the `Content-Type` passed to `c.body(csv, 200, { 'Content-Type': 'text/csv' })` or set with `c.header('Content-Type', ...)` is documented, also in helpers. Without one, `c.body()` is `application/octet-stream`. A plain `new Response(...)` is not read: use `c.body()` or `@response`.
 - **Generic interfaces and classes** (`ApiResponse<T>`, `Paginated<T>`, `c.json<ApiResponse<User>>(...)`, `satisfies`) are documented with `T` filled in. Class instances are documented the way `JSON.stringify` outputs them: getters, methods and `#private` fields are left out, and `toJSON()` is respected.
 - **Thrown errors**: the status is read from `new AppError(404, ...)`, from subclasses (`super(404, ...)`) or from fields (`status = 404`). Errors thrown inside services the handler calls are found up to three calls deep. The body is whatever the closest `app.onError` returns for that status. Without `onError`, only `HTTPException` is documented (as text), because Hono answers every other error with a plain 500.
 - A thrown error whose status is only known at runtime, or one thrown deeper than three calls, is not documented. Add it with `@response 404 {ErrorSchema}`.
