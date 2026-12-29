@@ -138,6 +138,8 @@ const PASSTHROUGH_METHODS = new Set([
 /** drizzle-zod (and drizzle-orm/zod) schema builders: the base shape comes from TypeScript, refinements from the code. */
 const DRIZZLE_FACTORIES = new Set(['createSelectSchema', 'createInsertSchema', 'createUpdateSchema']);
 
+const UNKNOWN = Symbol('unknown');
+
 class Converter {
   private readonly stack = new Set<string>();
   /** Function parameter -> the argument node (schema factories) or an already converted schema (drizzle refinements). */
@@ -392,7 +394,9 @@ class Converter {
         const options = arg && this.argumentFor(arg);
         for (const element of pattern.getElements()) {
           const name = element.getPropertyNameNode()?.getText() ?? element.getName();
-          values.push([nodeKey(element), this.valueOf(options && this.optionOf(options, name)) ?? element.getInitializer()]);
+          const option = options && this.optionOf(options, name);
+          // The default only applies when the option is certainly left out
+          values.push([nodeKey(element), option === UNKNOWN ? undefined : this.valueOf(option) ?? element.getInitializer()]);
         }
       } else {
         values.push([nodeKey(param), this.valueOf(arg)]);
@@ -422,13 +426,20 @@ class Converter {
     return (decl && this.bindings.get(nodeKey(decl))) ?? node;
   }
 
-  private optionOf(options: Node, name: string): Node | undefined {
+  /** The value of an option, undefined when it is not given, or UNKNOWN when it may come from an object that is not read. */
+  private optionOf(options: Node, name: string): Node | typeof UNKNOWN | undefined {
     let object = options;
+    if (object.getText() === 'undefined') return undefined;
     if (Node.isIdentifier(object)) object = unwrapExpression(getValueExpression(resolveDeclaration(object)) ?? object);
-    if (!Node.isObjectLiteralExpression(object)) return undefined;
-    const prop = object.getProperties().find(p => getPropertyName(p) === name);
-    if (prop && Node.isPropertyAssignment(prop)) return prop.getInitializer();
-    return prop && Node.isShorthandPropertyAssignment(prop) ? prop.getNameNode() : undefined;
+    if (!Node.isObjectLiteralExpression(object)) return UNKNOWN;
+    // The last one wins: `{ ...defaults, max: 5 }`
+    for (const prop of object.getProperties().reverse()) {
+      if (Node.isSpreadAssignment(prop)) return UNKNOWN;
+      if (getPropertyName(prop) !== name) continue;
+      if (Node.isPropertyAssignment(prop)) return prop.getInitializer();
+      return Node.isShorthandPropertyAssignment(prop) ? prop.getNameNode() : UNKNOWN;
+    }
+    return undefined;
   }
 
   /** The argument a factory parameter stands for (`keys` in `z.enum(keys)`, `options.keys`), or the node itself. */
@@ -442,7 +453,8 @@ class Converter {
       } else if (Node.isPropertyAccessExpression(node)) {
         const receiver = unwrapExpression(node.getExpression());
         const options = Node.isIdentifier(receiver) ? this.argumentFor(receiver) : receiver;
-        bound = options !== receiver ? this.optionOf(options, node.getName()) : undefined;
+        const option = options !== receiver ? this.optionOf(options, node.getName()) : undefined;
+        bound = option === UNKNOWN ? undefined : option;
       }
       if (!bound) break;
       node = unwrapExpression(bound);
@@ -639,9 +651,8 @@ class Converter {
         const obj = this.objectOf(schema);
         const ext = this.shape(args[0]);
         if (!obj) return { schema: mergeAllOf([schema, buildObject(ext.properties, ext.required)], this.ctx.registry), optional: base.optional };
-        const properties = { ...obj.properties, ...ext.properties };
-        const required = uniq([...obj.required.filter(r => !(r in ext.properties)), ...ext.required]);
-        return { schema: buildObject(properties, required, obj.additionalProperties), optional: base.optional };
+        addFields(obj, ext);
+        return { schema: buildObject(obj.properties, obj.required, obj.additionalProperties), optional: base.optional };
       }
       case 'merge': {
         const obj = this.objectOf(schema);
@@ -795,26 +806,7 @@ class Converter {
 
     for (const prop of node.getProperties()) {
       if (Node.isSpreadAssignment(prop)) {
-        const spread = this.shape(prop.getExpression(), depth + 1);
-        for (const [field, schema] of Object.entries(spread.properties)) {
-          const idx = required.indexOf(field);
-          const requiredThen = spread.conditional?.get(field);
-          if (requiredThen === undefined) {
-            properties[field] = schema;
-            conditional.delete(field);
-            if (!spread.required.includes(field)) {
-              if (idx >= 0) required.splice(idx, 1);
-            } else if (idx < 0) required.push(field);
-          } else if (field in properties) {
-            // The earlier field stays when the condition does not apply
-            properties[field] = eitherSchema(properties[field], schema);
-            if (idx >= 0 && !requiredThen) required.splice(idx, 1);
-            if (conditional.has(field)) conditional.set(field, conditional.get(field)! && requiredThen);
-          } else {
-            properties[field] = schema;
-            conditional.set(field, requiredThen);
-          }
-        }
+        addFields({ properties, required, conditional }, this.shape(prop.getExpression(), depth + 1));
         continue;
       }
       const name = getPropertyName(prop);
@@ -1177,6 +1169,30 @@ function buildObject(properties: Record<string, any>, required: string[], additi
   if (required.length) schema.required = required;
   if (additionalProperties !== undefined) schema.additionalProperties = additionalProperties;
   return schema;
+}
+
+/** Adds the fields of a spread or of `.extend()` to an object, in place. */
+function addFields(target: Shape, added: Shape): void {
+  const { properties, required, conditional } = target;
+  for (const [field, schema] of Object.entries(added.properties)) {
+    const idx = required.indexOf(field);
+    const requiredThen = added.conditional?.get(field);
+    if (requiredThen === undefined) {
+      properties[field] = schema;
+      conditional?.delete(field);
+      if (!added.required.includes(field)) {
+        if (idx >= 0) required.splice(idx, 1);
+      } else if (idx < 0) required.push(field);
+    } else if (field in properties) {
+      // The earlier field stays when the condition does not apply
+      properties[field] = eitherSchema(properties[field], schema);
+      if (idx >= 0 && !requiredThen) required.splice(idx, 1);
+      if (conditional?.has(field)) conditional.set(field, conditional.get(field)! && requiredThen);
+    } else {
+      properties[field] = schema;
+      conditional?.set(field, requiredThen);
+    }
+  }
 }
 
 /** One of two schemas. */

@@ -86,6 +86,46 @@ describe('shape factories (functions that return the fields of a schema)', () =>
   });
 });
 
+describe('options and conditions the generator cannot know', () => {
+  const { doc } = scan({
+    'src/app.ts': `${HEADER}
+      const admin = Math.random() > 0.5;
+      const opts = JSON.parse('{}') as { max?: number };
+      const limited = ({ max = 100 }: { max?: number } = {}) => ({ limit: z.number().max(max) });
+      const Base = z.object({ name: z.string(), age: z.number() });
+      const app = new Hono();
+      const spread = z.object({ ...limited({ ...opts }) });
+      const variable = z.object({ ...limited(opts) });
+      const after = z.object({ ...limited({ ...opts, max: 5 }) });
+      const left = z.object({ ...limited({}) });
+      const none = z.object({ ...limited() });
+      app.post('/extend', zValidator('json', Base.extend({ ...(admin ? { name: z.number(), role: z.string() } : {}), age: z.string() })), (c) => c.text(''));
+      app.get('/spread', zValidator('query', spread), (c) => c.text(''));
+      app.get('/variable', zValidator('query', variable), (c) => c.text(''));
+      app.get('/after', zValidator('query', after), (c) => c.text(''));
+      app.get('/left', zValidator('query', left), (c) => c.text(''));
+      app.get('/none', zValidator('query', none), (c) => c.text(''));
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+
+  it('keeps a base field that .extend() replaces only under a condition', () => {
+    expect((doc.paths['/extend'] as any).post.requestBody.content['application/json'].schema).toEqual({
+      type: 'object',
+      properties: { name: { anyOf: [{ type: 'string' }, { type: 'number' }] }, age: { type: 'string' }, role: { type: 'string' } },
+      required: ['name', 'age'],
+    });
+  });
+
+  it('uses the default of an option only when it is certainly left out', () => {
+    const maximum = (path: string) => byName((doc.paths[path] as any).get).limit.schema.maximum;
+    expect(maximum('/spread')).toBeUndefined();
+    expect(maximum('/variable')).toBeUndefined();
+    expect(maximum('/after')).toBe(5);
+    expect(maximum('/left')).toBe(100);
+    expect(maximum('/none')).toBe(100);
+  });
+});
+
 describe('component names', () => {
   it('uses .meta({ id }) as the component name and the variable name otherwise', () => {
     const { doc, lint } = scan({

@@ -148,13 +148,16 @@ function isAnyValue(type: Type): boolean {
   return !(type.getObjectFlags() & ts.ObjectFlags.ObjectLiteral);
 }
 
+/** The members of Hono's `StatusCode`; -1 stands for "unofficial" codes. */
+const STATUS_CODES = new Set([
+  -1, 100, 101, 102, 103, 200, 201, 202, 203, 204, 205, 206, 207, 208, 226, 300, 301, 302, 303, 304, 305, 306, 307, 308,
+  400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 421, 422, 423, 424, 425, 426, 428, 429, 431, 451,
+  500, 501, 502, 503, 504, 505, 506, 507, 508, 510, 511
+]);
+
 /** A wide status type such as `ContentfulStatusCode`: listing every HTTP status says nothing about the value. */
 function isAnyStatusCode(members: Type[]): boolean {
-  return members.length > 10 && members.every(m => {
-    const value = m.isNumberLiteral() ? (m.getLiteralValue() as number) : undefined;
-    // Hono's `StatusCode` types include -1 for "unofficial" codes
-    return value !== undefined && Number.isInteger(value) && (value === -1 || (value >= 100 && value <= 599));
-  });
+  return members.length > 10 && members.every(m => m.isNumberLiteral() && STATUS_CODES.has(m.getLiteralValue() as number));
 }
 
 function isClassMember(decl: Node): boolean {

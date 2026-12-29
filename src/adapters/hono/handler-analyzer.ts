@@ -64,6 +64,11 @@ export interface ErrorHandlerResponse {
   response: IRResponse;
 }
 
+/** A response, with the context method that sent it when its type does not show the content type. */
+interface FoundResponse extends IRResponse {
+  sentWith?: 'text' | 'body';
+}
+
 interface HandlerItem {
   /** The node passed to the route (or produced by expanding it). Used for name-based matching. */
   origin: Node;
@@ -166,8 +171,8 @@ function expandHandler(origin: Node, raw: Node, out: HandlerItem[], depth: numbe
  * The first parameter of the handler is the Hono Context; only calls on *that* parameter are considered,
  * so `map.get()`, `fetch().json()` etc. are never mistaken for responses.
  */
-export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxIndex = 0, depth = 0, visited = new Set<string>()): IRResponse[] {
-  const responses: IRResponse[] = [];
+export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxIndex = 0, depth = 0, visited = new Set<string>()): FoundResponse[] {
+  const responses: FoundResponse[] = [];
   visited.add(nodeKey(fn));
   const params = (fn as any).getParameters?.() as Node[] | undefined;
   const ctxParam = params?.[ctxIndex];
@@ -198,9 +203,13 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     return found;
   };
   const statusSetBefore = (call: CallExpression) => setBefore(call, 'status', args => statusesOf(args[0]));
-  /** From the headers passed to `c.body(data, 200, headers)` / `c.body(data, { headers })`, or `c.header('Content-Type', ...)`. */
-  const contentTypeOf = (call: CallExpression): string | undefined => {
+  /**
+   * From the headers passed to `c.body(data, 200, headers)` / `c.body(data, { headers })`, or `c.header('Content-Type', ...)`.
+   * `c.text()` and `c.html()` replace any content type but the one in their third argument.
+   */
+  const contentTypeOf = (call: CallExpression, method: string): string | undefined => {
     const args = call.getArguments();
+    if (method === 'text' || method === 'html') return contentTypeIn(args[2]);
     return contentTypeIn(args[2])
       ?? contentTypeIn(propertyOf(args[1], 'headers'))
       ?? setBefore(call, 'header', ([name, value]) => (evaluateStaticString(name)?.toLowerCase() === 'content-type' ? mediaType(evaluateStaticString(value)) : undefined));
@@ -264,21 +273,23 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
           responses.push({
             statusCode: status,
             schema: { jsonSchema: { type: 'string' }, isAnonymous: true },
-            contentType: contentTypeOf(call) ?? (method === 'text' ? 'text/plain' : 'text/html'),
-            source: 'inferred'
+            contentType: contentTypeOf(call, method) ?? (method === 'text' ? 'text/plain' : 'text/html'),
+            source: 'inferred',
+            ...(method === 'text' ? { sentWith: 'text' as const } : {})
           });
         }
         break;
       }
       case 'body': {
         const isNull = args[0] && unwrapExpression(args[0]).getKind() === SyntaxKind.NullKeyword;
-        const contentType = contentTypeOf(call) ?? 'application/octet-stream';
+        const contentType = contentTypeOf(call, method) ?? 'application/octet-stream';
         for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: contentTypeSchema(contentType), isAnonymous: true },
             contentType: isNull ? undefined : contentType,
-            source: 'inferred'
+            source: 'inferred',
+            sentWith: 'body'
           });
         }
         break;
@@ -293,9 +304,9 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
         break;
       case 'newResponse':
         for (const status of statusesOf(args[1]) ?? [200]) {
-          const contentType = contentTypeOf(call);
+          const contentType = contentTypeOf(call, method);
           const schema = contentType && args[0]?.getKind() !== SyntaxKind.NullKeyword ? { jsonSchema: contentTypeSchema(contentType), isAnonymous: true } : undefined;
-          responses.push({ statusCode: status, schema, contentType: schema && contentType, source: 'inferred' });
+          responses.push({ statusCode: status, schema, contentType: schema && contentType, source: 'inferred', sentWith: 'body' });
         }
         break;
       default:
@@ -324,18 +335,20 @@ function returnedResponses(fn: Node, infer: boolean): IRResponse[] {
       const decl = resolveDeclaration(node);
       if (Node.isVariableDeclaration(decl)) add(decl.getInitializer(), depth + 1);
     } else if (Node.isNewExpression(node) && isWebResponse(node.getExpression())) {
-      out.push(webResponse(node.getArguments(), infer));
+      out.push(...webResponses(node.getArguments(), infer));
     } else if (Node.isCallExpression(node)) {
       const callee = unwrapExpression(node.getExpression());
       if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'json' || !isWebResponse(callee.getExpression())) return;
       const [data, init] = node.getArguments();
       const jsonSchema = infer && data ? safeTypeToSchema(data) : undefined;
-      out.push({
-        statusCode: statusesOf(propertyOf(init, 'status'))?.[0] ?? 200,
-        schema: jsonSchema !== undefined ? { jsonSchema, isAnonymous: true } : undefined,
-        contentType: 'application/json',
-        source: 'inferred'
-      });
+      for (const status of statusesOf(propertyOf(init, 'status')) ?? [200]) {
+        out.push({
+          statusCode: status,
+          schema: jsonSchema !== undefined ? { jsonSchema, isAnonymous: true } : undefined,
+          contentType: 'application/json',
+          source: 'inferred'
+        });
+      }
     }
   };
   const body = Node.isArrowFunction(fn) ? fn.getBody() : undefined;
@@ -353,8 +366,12 @@ function isWebResponse(raw: Node): boolean {
   return !decl || decl.getSourceFile().isDeclarationFile();
 }
 
-function webResponse([body, init]: Node[], infer: boolean): IRResponse {
-  const status = statusesOf(propertyOf(init, 'status'))?.[0] ?? 200;
+/** `new Response(body, init)`: one response for each status it can have. */
+function webResponses([body, init]: Node[], infer: boolean): IRResponse[] {
+  return (statusesOf(propertyOf(init, 'status')) ?? [200]).map(status => webResponse(status, body, init, infer));
+}
+
+function webResponse(status: number, body: Node | undefined, init: Node | undefined, infer: boolean): IRResponse {
   const node = body && unwrapExpression(body);
   const unknown: IRResponse = { statusCode: status, source: 'inferred' };
   if (!node || node.getKind() === SyntaxKind.NullKeyword || node.getText() === 'undefined' || status === 204 || status === 304) return unknown;
@@ -375,7 +392,8 @@ function webResponse([body, init]: Node[], infer: boolean): IRResponse {
 
 function isText(node: Node): boolean {
   const type = node.getType();
-  return type.isString() || type.isStringLiteral() || type.isTemplateLiteral();
+  const members = (type.isUnion() ? type.getUnionTypes() : [type]).filter(t => !t.isNull() && !t.isUndefined());
+  return members.length > 0 && members.every(t => t.isString() || t.isStringLiteral() || t.isTemplateLiteral());
 }
 
 /**
@@ -383,7 +401,7 @@ function isText(node: Node): boolean {
  * (what the RPC client uses), so a helper that returns it carries its body and status in its return type, generics
  * included. Helpers declared as returning a plain `Response` are followed into their body instead.
  */
-function helperResponses(call: CallExpression, ctxArg: number, options: HandlerAnalysisOptions, depth: number, visited: Set<string>): IRResponse[] {
+function helperResponses(call: CallExpression, ctxArg: number, options: HandlerAnalysisOptions, depth: number, visited: Set<string>): FoundResponse[] {
   let returnType: Type | undefined;
   try {
     returnType = call.getReturnType();
@@ -398,10 +416,12 @@ function helperResponses(call: CallExpression, ctxArg: number, options: HandlerA
     // inference of the status). Read it from the helper's body instead.
     const statuses = body().map(r => Number(r.statusCode)).filter(n => n >= 100 && n <= 599);
     return statuses.length ? [...new Set(statuses)] : undefined;
-  }, status => {
+  }, (status, sentWith) => {
     // The type does not say which content type `c.body()` / `c.text()` sends: read it from the helper's body
-    const raw = body().filter(r => r.contentType && r.contentType !== 'application/json');
-    return raw.find(r => Number(r.statusCode) === status) ?? (new Set(raw.map(r => r.contentType)).size === 1 ? raw[0] : undefined);
+    const raw = body().filter(r => r.contentType && r.sentWith === sentWith);
+    const sameStatus = raw.filter(r => Number(r.statusCode) === status);
+    if (sameStatus.length) return sameStatus;
+    return new Set(raw.map(r => r.contentType)).size === 1 ? [raw[0]] : [];
   });
   if (fromType) return fromType;
   return isResponseLike(returnType) ? body() : [];
@@ -411,13 +431,13 @@ function typedResponsesOf(
   type: Type,
   call: CallExpression,
   bodyStatuses: () => number[] | undefined,
-  rawResponse: (status: number) => IRResponse | undefined
-): IRResponse[] | undefined {
+  rawResponses: (status: number, sentWith: 'text' | 'body') => IRResponse[]
+): FoundResponse[] | undefined {
   const members = unwrapPromise(type);
   const typed = members.filter(m => m.getProperty('_status') && m.getProperty('_format'));
   if (!typed.length) return undefined;
 
-  const out: IRResponse[] = [];
+  const out: FoundResponse[] = [];
   for (const member of typed) {
     const statusType = member.getProperty('_status')!.getTypeAtLocation(call);
     let statuses = literalValuesOfType(statusType)?.filter((v): v is number => typeof v === 'number');
@@ -444,12 +464,16 @@ function typedResponsesOf(
     }
     for (const status of statuses) {
       if (format === 'text') {
-        out.push({ statusCode: status, schema: { jsonSchema: { type: 'string' }, isAnonymous: true }, contentType: rawResponse(status)?.contentType ?? 'text/plain', source: 'inferred' });
+        const types = rawResponses(status, 'text').map(r => r.contentType);
+        for (const contentType of types.length ? types : ['text/plain']) {
+          out.push({ statusCode: status, schema: { jsonSchema: { type: 'string' }, isAnonymous: true }, contentType, source: 'inferred', sentWith: 'text' });
+        }
       } else if (format === 'json') {
         out.push({ statusCode: status, schema: schema !== undefined ? { jsonSchema: schema, isAnonymous: true } : undefined, contentType: 'application/json', source: 'inferred' });
       } else {
-        const raw = format === 'body' && status !== 204 && status !== 304 ? rawResponse(status) : undefined;
-        out.push({ statusCode: status, schema: raw?.schema, contentType: raw?.contentType, source: 'inferred' });
+        const raw = format === 'body' && status !== 204 && status !== 304 ? rawResponses(status, 'body') : [];
+        for (const { schema: rawSchema, contentType } of raw) out.push({ statusCode: status, schema: rawSchema, contentType, source: 'inferred', sentWith: 'body' });
+        if (!raw.length) out.push({ statusCode: status, source: 'inferred' });
       }
     }
   }

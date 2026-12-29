@@ -98,3 +98,61 @@ describe('content type of c.body() and c.text()', () => {
     expect(result.diagnostics!.filter(d => d.level === 'warning')).toEqual([]);
   });
 });
+
+describe('several statuses, content types and text bodies', () => {
+  const { doc } = scan({
+    'src/app.ts': `
+      import { Hono } from 'hono';
+      import type { Context } from 'hono';
+      const app = new Hono();
+      const ok = Math.random() > 0.5;
+      const mixed = (c: Context) => ok ? c.body('a', 200, { 'Content-Type': 'application/pdf' }) : c.text('no');
+      const files = (c: Context) => ok ? c.body('a', 200, { 'Content-Type': 'application/pdf' }) : c.body('a', 200, { 'Content-Type': 'text/csv' });
+      app.get('/web', () => new Response('x', { status: ok ? 200 : 404 }));
+      app.get('/web-json', () => Response.json({ a: 1 }, { status: ok ? 200 : 404 }));
+      app.get('/web-union', () => new Response(ok ? 'yes' : 'no'));
+      app.get('/web-mixed', () => new Response(ok ? 'yes' : new Uint8Array(1)));
+      app.get('/mixed', (c) => mixed(c));
+      app.get('/files', (c) => files(c));
+      app.get('/text-header', (c) => { c.header('Content-Type', 'text/csv'); return c.text('a,b'); });
+      app.get('/text-init', (c) => c.text('a,b', { headers: { 'Content-Type': 'text/csv' } }));
+      app.get('/text-third', (c) => c.text('a,b', 200, { 'Content-Type': 'text/csv' }));
+      app.get('/html-header', (c) => { c.header('Content-Type', 'application/xhtml+xml'); return c.html('<p/>'); });
+      type Dpi = 110 | 120 | 130 | 140 | 150 | 160 | 170 | 180 | 190 | 200 | 210;
+      app.get('/dpi', (c) => c.json({ dpi: 110 as Dpi }));
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+  const responses = (path: string) => (doc.paths[path] as any).get.responses;
+  const types = (path: string) => Object.keys(responses(path)['200'].content);
+
+  it('documents every status of a web standard response', () => {
+    for (const path of ['/web', '/web-json']) {
+      expect(Object.keys(responses(path)), path).toEqual(['200', '404']);
+      expect(responses(path)['404'].content, path).toEqual(responses(path)['200'].content);
+    }
+  });
+
+  it('documents a union of strings as text, and a union with bytes as binary', () => {
+    expect(types('/web-union')).toEqual(['text/plain']);
+    expect(types('/web-mixed')).toEqual(['application/octet-stream']);
+  });
+
+  it('keeps the content type of each response of a helper', () => {
+    expect(responses('/mixed')['200'].content).toEqual({
+      'application/pdf': { schema: { type: 'string', format: 'binary' } },
+      'text/plain': { schema: { type: 'string' } },
+    });
+    expect(types('/files').sort()).toEqual(['application/pdf', 'text/csv']);
+  });
+
+  it('only takes the third argument of c.text() and c.html(), like Hono', () => {
+    expect(types('/text-header')).toEqual(['text/plain']);
+    expect(types('/text-init')).toEqual(['text/plain']);
+    expect(types('/text-third')).toEqual(['text/csv']);
+    expect(types('/html-header')).toEqual(['text/html']);
+  });
+
+  it('keeps the values of a numeric union that are not HTTP statuses', () => {
+    expect(responses('/dpi')['200'].content['application/json'].schema.properties.dpi.enum).toHaveLength(11);
+  });
+});
