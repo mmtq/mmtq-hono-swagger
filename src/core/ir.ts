@@ -66,6 +66,8 @@ export interface IRFormField {
 export interface IRFormBody {
   /** Object schemas the whole form is parsed with */
   schemas: any[];
+  /** Object schemas only some requests are parsed with, e.g. one for each value of a `kind` field */
+  alternatives?: any[];
   /** Files and fields read one by one */
   fields: IRFormField[];
 }

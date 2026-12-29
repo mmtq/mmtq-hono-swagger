@@ -18,6 +18,8 @@ The generated document changes for apps that use the patterns below: more parame
 - A returned `new Response(...)` or `Response.json(...)` documents its status, content type and data; it was an empty 200.
 - `c.body()`, `c.text()` and `c.newResponse()` document the `Content-Type` they are sent with. In a helper, `c.body()` had no content at all.
 - Two validators for the same target on one route are both documented; only the last one was.
+- `.extend()` with fields added under a condition keeps the base field those would replace.
+- A factory option that may come from an object the generator cannot read (`sortBy({ ...options })`) is left out of the schema instead of documented with its default.
 
 ### Internal
 - CI also runs the tests with Hono 5.

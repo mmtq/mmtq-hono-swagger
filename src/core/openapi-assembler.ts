@@ -1,5 +1,6 @@
 import type { OpenAPIV3 } from 'openapi-types';
-import type { Diagnostic, IRFormField, IRResponse, IRRoute, IRSchema, SecurityRequirement } from './ir';
+import { eitherSchema } from './nullable';
+import type { Diagnostic, IRFormBody, IRFormField, IRResponse, IRRoute, IRSchema, SecurityRequirement } from './ir';
 import { contentTypeSchema } from './content-type';
 import { deepMerge } from './jsdoc-parser';
 
@@ -221,7 +222,7 @@ function buildRequestBody(route: IRRoute, doc: OpenAPIV3.Document): OpenAPIV3.Re
       if (schema === undefined) {
         schema = validated !== undefined && route.requestBodyType === 'form'
           ? validated
-          : route.inferredForm && formSchema(route.inferredForm.schemas, route.inferredForm.fields, doc);
+          : route.inferredForm && inferredFormSchema(route.inferredForm, doc);
       }
     }
     if (declared.files.length) schema = formSchema(schema === undefined ? [] : [schema], declared.files, doc);
@@ -233,11 +234,33 @@ function buildRequestBody(route: IRRoute, doc: OpenAPIV3.Document): OpenAPIV3.Re
   }
   if (validated !== undefined && route.requestBodyType !== 'form') return { required: true, content: { 'application/json': { schema: validated } } };
 
-  const schema = validated ?? (route.inferredForm && formSchema(route.inferredForm.schemas, route.inferredForm.fields, doc));
+  const schema = validated ?? (route.inferredForm && inferredFormSchema(route.inferredForm, doc));
   if (schema === undefined) return undefined;
   const content: Record<string, OpenAPIV3.MediaTypeObject> = { 'multipart/form-data': { schema } };
   if (!containsBinary(schema, doc)) content['application/x-www-form-urlencoded'] = { schema };
   return { required: true, content };
+}
+
+/** The fields of a form the handler reads itself. */
+function inferredFormSchema({ schemas, alternatives = [], fields }: IRFormBody, doc: OpenAPIV3.Document): any {
+  // A single schema that is not always used is still the only description of the form
+  if (!schemas.length && alternatives.length < 2) return formSchema(alternatives, fields, doc);
+  return formSchema(alternatives.length ? [...schemas, oneOfForms(alternatives, schemas, doc)] : schemas, fields, doc);
+}
+
+/** The fields of forms of which each request sends one: a field is required when all of them require it. */
+function oneOfForms(alternatives: any[], always: any[], doc: OpenAPIV3.Document): any {
+  const known = always.flatMap(schema => Object.keys(flattenObject(schema, doc)?.properties ?? {}));
+  const forms = alternatives.flatMap(schema => flattenObject(schema, doc) ?? []);
+  const properties: Record<string, any> = {};
+  for (const form of forms) {
+    for (const [name, schema] of Object.entries(form.properties)) {
+      if (!known.includes(name)) properties[name] = name in properties ? eitherSchema(properties[name], schema) : schema;
+    }
+  }
+  // With a schema that always applies, a single alternative is an addition only some requests have
+  const required = forms.length < 2 ? [] : forms[0].required.filter(name => forms.every(form => form.required.includes(name)));
+  return { type: 'object', properties, ...(required.length ? { required } : {}) };
 }
 
 /** One object with every field, so Swagger UI can show an input for each (it cannot for `allOf`). */

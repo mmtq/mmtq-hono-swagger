@@ -187,22 +187,27 @@ function direct(statement: Node): Node[] {
 // Does the code run at all?
 // ---------------------------------------------------------------------------
 
-/** A condition that decides whether a node runs: it only does when the condition is `needed`. */
+/** A condition that decides whether a node runs: it only does when the condition is `needed`. A `case` has no condition to evaluate. */
 interface Guard {
-  condition: Node;
+  condition?: Node;
   needed: boolean;
   frame: Frame;
 }
 
 /** Is the call left out in the given state, e.g. `if (raw) schema.parse(raw)` when `raw` is missing? */
 export function isSkipped(call: Node, frame: Frame, stateOf: (frame: Frame) => StateOf): boolean {
-  return guardsOf(call, frame).some(guard => evaluate(guard.condition, stateOf(guard.frame)) === !guard.needed);
+  return guardsOf(call, frame).some(guard => guard.condition && evaluate(guard.condition, stateOf(guard.frame)) === !guard.needed);
+}
+
+/** Does the call only run under some condition, whatever it is? */
+export function isConditional(call: Node, frame: Frame): boolean {
+  return guardsOf(call, frame).length > 0;
 }
 
 /** The conditions around a node and the early returns before it, here and where a helper was called. An early return that fails does not count. */
 function guardsOf(from: Node, frame: Frame): Guard[] {
   const guards: Guard[] = [];
-  const add = (condition: Node, needed: boolean) => guards.push({ condition, needed, frame });
+  const add = (condition: Node | undefined, needed: boolean) => guards.push({ condition, needed, frame });
   for (let node = from; node !== frame.fn; ) {
     const parent = node.getParent();
     if (!parent) break;
@@ -213,6 +218,7 @@ function guardsOf(from: Node, frame: Frame): Guard[] {
       if (operator === SyntaxKind.AmpersandAmpersandToken) add(parent.getLeft(), true);
       if (operator === SyntaxKind.BarBarToken) add(parent.getLeft(), false);
     }
+    if (Node.isCaseClause(parent) || Node.isDefaultClause(parent)) add(undefined, true);
     if (Node.isStatement(node)) {
       for (const earlier of node.getPreviousSiblings()) {
         if (!Node.isIfStatement(earlier)) continue;

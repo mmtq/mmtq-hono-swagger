@@ -721,13 +721,24 @@ class HonoRouteExtractor {
   }
 
   private mergeForms(inputs: HandlerAnalysis['inputs']): IRFormBody | undefined {
-    const forms = (inputs ?? []).flatMap(i => i.form ?? []);
-    return forms.length ? { schemas: forms.flatMap(f => f.schemas), fields: forms.flatMap(f => f.fields) } : undefined;
+    // Next to `c.req.json()` the form is only one of the bodies the route accepts
+    const forms = (inputs ?? []).flatMap(i => (i.readsJson ? [] : i.form ?? []));
+    if (!forms.length) return undefined;
+    return { schemas: forms.flatMap(f => f.schemas), alternatives: forms.flatMap(f => f.alternatives ?? []), fields: forms.flatMap(f => f.fields) };
   }
 
   private reportUnknownForm(call: CallExpression, analysis: HandlerAnalysis): void {
+    if (analysis.validators.some(v => v.target === 'form' || v.target === 'json')) return;
+    if (analysis.inputs?.some(i => i.form && i.readsJson)) {
+      this.diagnostics.push({
+        level: 'info',
+        message: 'This route reads a JSON body and a form, so its request body is not documented: add "@body <content type> {Schema}"',
+        ...describeLocation(call)
+      });
+      return;
+    }
     const form = this.mergeForms(analysis.inputs);
-    if (!form || form.schemas.length || form.fields.length || analysis.validators.some(v => v.target === 'form' || v.target === 'json')) return;
+    if (!form || form.schemas.length || form.alternatives?.length || form.fields.length) return;
     this.diagnostics.push({
       level: 'info',
       message: 'This route reads a form whose fields could not be determined: add "@body multipart/form-data {Schema}" and "@formFile <name>"',

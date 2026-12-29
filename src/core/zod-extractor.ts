@@ -1,4 +1,4 @@
-import { NULL_SCHEMA, makeNullable, unionOf } from './nullable';
+import { NULL_SCHEMA, eitherSchema, makeNullable, unionOf } from './nullable';
 import { Node, SyntaxKind } from 'ts-morph';
 import type { CallExpression, ParameterDeclaration, Type, TypeChecker } from 'ts-morph';
 import { typeToSchema } from './type-to-schema';
@@ -1214,11 +1214,6 @@ function addFields(target: Shape, added: Shape): void {
       conditional?.set(field, requiredThen);
     }
   }
-}
-
-/** One of two schemas. */
-function eitherSchema(a: any, b: any): any {
-  return JSON.stringify(a) === JSON.stringify(b) ? a : unionOf([a, b]);
 }
 
 function mergeAllOf(parts: any[], registry?: SchemaRegistry): any {

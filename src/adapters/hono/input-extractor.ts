@@ -24,7 +24,7 @@ import {
   outermostAwait
 } from './frame';
 import type { Frame } from './frame';
-import { endsRequest, failedCheckEndsRequest, failureIsCaught, isSkipped } from './rejection';
+import { endsRequest, failedCheckEndsRequest, failureIsCaught, isConditional, isSkipped } from './rejection';
 import type { StateOf } from './rejection';
 import type { IRFormBody, IRParameter } from '../../core/ir';
 
@@ -33,6 +33,8 @@ export interface HandlerInputs {
   parameters: IRParameter[];
   /** Set when the handler, or a helper it passes the context to, reads a form body. */
   form?: IRFormBody;
+  /** The handler also reads a JSON body, so a form is only one of the bodies it accepts. */
+  readsJson?: boolean;
 }
 
 type Location = 'query' | 'path' | 'header';
@@ -66,6 +68,7 @@ export function collectInputs(fn: Node, zod: ZodExtractContext, ctxIndex = 0): H
 function visit(frame: Frame, zod: ZodExtractContext, inputs: HandlerInputs, depth: number): void {
   for (const call of frame.fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
     if (isFormRead(call, frame)) formOf(inputs);
+    if (requestMethod(call, frame) === 'json') inputs.readsJson = true;
     readFile(call, frame, inputs);
     readParsed(call, frame, zod, inputs);
     if (depth < MAX_DEPTH) {
@@ -91,7 +94,8 @@ function readParsed(call: CallExpression, frame: Frame, zod: ZodExtractContext, 
 
   const { schema, optional } = extractZodSchemaWithMeta(schemaNode, zod, callsOf(frame));
   const enforced = (!callee.getName().startsWith('safe') || failedCheckEndsRequest(call, frame)) && !failureIsCaught(call, frame);
-  document(source, { schema, required: !optional && enforced && !mayBeMissing(call, source, frame) }, enforced, zod, inputs);
+  const required = !optional && enforced && !mayBeMissing(call, source, frame);
+  document(source, { schema, required }, { enforced, conditional: isConditional(call, frame) }, zod, inputs);
 }
 
 /** `if (raw) schema.parse(raw)`: the check is skipped when there is no value, and nothing else asks for one. */
@@ -112,13 +116,21 @@ function mayBeMissing(call: Node, source: InputSource, frame: Frame): boolean {
   return true;
 }
 
+/** What the check of an input says about it, whatever its fields are */
+interface Check {
+  /** Does a bad value end the request? */
+  enforced: boolean;
+  /** Is the check only done for some requests? */
+  conditional: boolean;
+}
+
 /** Fields of a spread that the object around it also sets: after the spread (the input is not used) or before it (a default). */
 interface Overrides { replaced: string[]; defaulted: string[] }
 
 function document(
   source: InputSource,
   value: { schema: any; required: boolean },
-  enforced: boolean,
+  check: Check,
   zod: ZodExtractContext,
   inputs: HandlerInputs,
   { replaced, defaulted }: Overrides = { replaced: [], defaulted: [] }
@@ -132,34 +144,36 @@ function document(
   // Only an object can describe the fields; other data derived from an upload (parsed rows) is not the form itself
   const fields = objectFields(value.schema, zod);
   if (!fields) return;
+  const { enforced, conditional } = check;
   const field = (name: string) => ({ schema: fields.properties[name], required: enforced && fields.required.includes(name) && !defaulted.includes(name) });
   if (source.kind === 'whole') {
     const without = [...replaced, ...(source.without ?? [])];
     const names = Object.keys(fields.properties).filter(name => !without.includes(name));
     if (source.in !== 'form') {
       for (const name of names) addParameter(inputs, { in: source.in, name, ...field(name) });
-    } else if (enforced && !without.length && !defaulted.length) {
-      formOf(inputs).schemas.push(value.schema);
-    } else {
-      const required = names.filter(name => field(name).required);
-      formOf(inputs).schemas.push({
-        type: 'object',
-        properties: Object.fromEntries(names.map(name => [name, fields.properties[name]])),
-        ...(required.length ? { required } : {})
-      });
+      return;
     }
+    const required = names.filter(name => field(name).required);
+    const schema = enforced && !without.length && !defaulted.length ? value.schema : {
+      type: 'object',
+      properties: Object.fromEntries(names.map(name => [name, fields.properties[name]])),
+      ...(required.length ? { required } : {})
+    };
+    const form = formOf(inputs);
+    if (conditional) (form.alternatives ??= []).push(schema);
+    else form.schemas.push(schema);
     return;
   }
   source.parts.forEach((part, i) => {
     if (!part.source) return;
     if (part.key === undefined) {
       const keys = (parts: ObjectSource['parts']) => parts.flatMap(p => p.key ?? []);
-      document(part.source, value, enforced, zod, inputs, {
+      document(part.source, value, check, zod, inputs, {
         replaced: [...replaced, ...keys(source.parts.slice(i + 1))],
         defaulted: [...defaulted, ...keys(source.parts.slice(0, i))]
       });
     } else if (part.key in fields.properties && !replaced.includes(part.key)) {
-      document(part.source, field(part.key), enforced, zod, inputs);
+      document(part.source, field(part.key), check, zod, inputs);
     }
   });
 }

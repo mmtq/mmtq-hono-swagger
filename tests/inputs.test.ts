@@ -490,3 +490,62 @@ describe('is a form entry a file, and is it required?', () => {
     expect(schema(name)).toEqual({ type: 'object' });
   });
 });
+
+describe('forms that differ between requests', () => {
+  const bodies: Record<string, string> = {
+    'early-return': `if (b.kind === 'a') return c.json(A.parse(b)); return c.json(B.parse(b));`,
+    'if-else': `if (b.kind === 'a') { A.parse(b); } else { B.parse(b); } return c.json({});`,
+    ternary: `return c.json(b.kind === 'a' ? A.parse(b) : B.parse(b));`,
+    switch: `switch (b.kind) { case 'a': return c.json(A.parse(b)); default: return c.json(B.parse(b)); }`,
+    addition: `const base = Base.parse(b); if (base.kind === 'a') A.parse(b); return c.json(base);`,
+    together: `return c.json({ ...A.parse(b), ...Other.parse(b) });`,
+    single: `if (!b.kind) return c.json({ e: 1 }, 400); return c.json(A.parse(b));`,
+  };
+  const { doc, result } = scan({
+    'src/app.ts': `${HEADER}
+      const A = z.object({ kind: z.literal('a'), a: z.string() });
+      const B = z.object({ kind: z.literal('b'), b: z.string() });
+      const Base = z.object({ kind: z.enum(['a', 'b']) });
+      const Other = z.object({ other: z.string() });
+      const app = new Hono();
+      ${Object.entries(bodies).map(([name, body]) => `app.post('/${name}', async (c) => { const b = await c.req.parseBody(); ${body} });`).join('\n')}
+      app.post('/json-or-form', async (c) => {
+        const isJson = c.req.header('content-type') === 'application/json';
+        const b = isJson ? await c.req.json() : await c.req.parseBody();
+        return c.json(A.parse(b));
+      });
+      /** @body application/json {A} */
+      app.post('/json-or-form-stated', async (c) => {
+        const b = c.req.header('x') ? await c.req.json() : await c.req.parseBody();
+        return c.json(A.parse(b));
+      });
+      export default app;`,
+  }, { entry: 'src/app.ts' });
+  const body = (path: string) => (doc.paths[path] as any).post.requestBody;
+  const schema = (path: string) => body(path).content['multipart/form-data'].schema;
+  const string = { type: 'string' };
+  const kind = (value: string) => ({ type: 'string', enum: [value] });
+
+  it.each(['early-return', 'if-else', 'ternary', 'switch'])('requires only what every alternative requires: %s', name => {
+    expect(schema(`/${name}`)).toEqual({
+      type: 'object',
+      properties: { kind: { anyOf: [kind('a'), kind('b')] }, a: string, b: string },
+      required: ['kind'],
+    });
+  });
+
+  it('adds the fields of a schema that only applies to some requests as optional', () => {
+    expect(schema('/addition')).toEqual({ type: 'object', properties: { kind: { type: 'string', enum: ['a', 'b'] }, a: string }, required: ['kind'] });
+  });
+
+  it('requires the fields of schemas that are applied together, and of a single schema', () => {
+    expect(schema('/together').required).toEqual(['kind', 'a', 'other']);
+    expect(schema('/single')).toEqual({ $ref: '#/components/schemas/A' });
+  });
+
+  it('does not document a form as the only body of a route that also reads JSON', () => {
+    expect(body('/json-or-form')).toBeUndefined();
+    expect(Object.keys(body('/json-or-form-stated').content)).toEqual(['application/json']);
+    expect(result.diagnostics!.filter(d => /JSON body and a form/.test(d.message))).toHaveLength(1);
+  });
+});
