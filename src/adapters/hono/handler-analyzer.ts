@@ -303,7 +303,79 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     }
   }
 
+  responses.push(...returnedResponses(fn, infer));
   return responses;
+}
+
+/**
+ * Web standard responses the function returns itself: `return new Response(csv, { headers })`, `Response.json(data)`.
+ * One that is built for another purpose, or in a nested function, is not a response of the route.
+ */
+function returnedResponses(fn: Node, infer: boolean): IRResponse[] {
+  const out: IRResponse[] = [];
+  const add = (raw: Node | undefined, depth = 0): void => {
+    let node = raw && unwrapExpression(raw);
+    while (Node.isAwaitExpression(node)) node = unwrapExpression(node.getExpression());
+    if (!node || depth > 5) return;
+    if (Node.isConditionalExpression(node)) {
+      add(node.getWhenTrue(), depth + 1);
+      add(node.getWhenFalse(), depth + 1);
+    } else if (Node.isIdentifier(node)) {
+      const decl = resolveDeclaration(node);
+      if (Node.isVariableDeclaration(decl)) add(decl.getInitializer(), depth + 1);
+    } else if (Node.isNewExpression(node) && isWebResponse(node.getExpression())) {
+      out.push(webResponse(node.getArguments(), infer));
+    } else if (Node.isCallExpression(node)) {
+      const callee = unwrapExpression(node.getExpression());
+      if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'json' || !isWebResponse(callee.getExpression())) return;
+      const [data, init] = node.getArguments();
+      const jsonSchema = infer && data ? safeTypeToSchema(data) : undefined;
+      out.push({
+        statusCode: statusesOf(propertyOf(init, 'status'))?.[0] ?? 200,
+        schema: jsonSchema !== undefined ? { jsonSchema, isAnonymous: true } : undefined,
+        contentType: 'application/json',
+        source: 'inferred'
+      });
+    }
+  };
+  const body = Node.isArrowFunction(fn) ? fn.getBody() : undefined;
+  if (body && !Node.isBlock(body)) add(body);
+  for (const statement of fn.getDescendantsOfKind(SyntaxKind.ReturnStatement)) {
+    if (statement.getFirstAncestor(isFunctionLike) === fn) add(statement.getExpression());
+  }
+  return out;
+}
+
+function isWebResponse(raw: Node): boolean {
+  const node = unwrapExpression(raw);
+  if (!Node.isIdentifier(node) || node.getText() !== 'Response') return false;
+  const decl = resolveDeclaration(node);
+  return !decl || decl.getSourceFile().isDeclarationFile();
+}
+
+function webResponse([body, init]: Node[], infer: boolean): IRResponse {
+  const status = statusesOf(propertyOf(init, 'status'))?.[0] ?? 200;
+  const node = body && unwrapExpression(body);
+  const unknown: IRResponse = { statusCode: status, source: 'inferred' };
+  if (!node || node.getKind() === SyntaxKind.NullKeyword || node.getText() === 'undefined' || status === 204 || status === 304) return unknown;
+  // `new Response(res.body, res)`: the type is whatever the other response has
+  if (init && !objectLiteral(init)) return unknown;
+
+  let headers = propertyOf(init, 'headers');
+  const wrapped = headers && unwrapExpression(headers);
+  if (Node.isNewExpression(wrapped)) headers = wrapped.getArguments()[0]; // new Headers({ ... })
+  const contentType = contentTypeIn(headers) ?? (headers ? undefined : isText(node) ? 'text/plain' : 'application/octet-stream');
+  if (!contentType) return unknown;
+
+  // `new Response(JSON.stringify(data), ...)`
+  const data = Node.isCallExpression(node) && node.getExpression().getText() === 'JSON.stringify' ? node.getArguments()[0] : undefined;
+  const jsonSchema = (infer && /json$/.test(contentType) && data && safeTypeToSchema(data)) || contentTypeSchema(contentType);
+  return { statusCode: status, schema: { jsonSchema, isAnonymous: true }, contentType, source: 'inferred' };
+}
+
+function isText(node: Node): boolean {
+  const type = node.getType();
+  return type.isString() || type.isStringLiteral() || type.isTemplateLiteral();
 }
 
 /**

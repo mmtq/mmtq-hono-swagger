@@ -31,7 +31,7 @@ export interface IRRoute {
   inferredParameters?: IRParameter[];
   /** A form body read without a validator. Used when there is no `requestBody`. */
   inferredForm?: IRFormBody;
-  /** Request body stated in JSDoc (`@body`, `@file`). Wins over everything else. */
+  /** Request body stated in JSDoc (`@body`, `@formFile`). Wins over everything else. */
   declaredBody?: IRDeclaredBody;
   responses: IRResponse[];
   /** What the app's `onError` answers for a 401 (the body of the automatic 401 on protected operations). */
@@ -71,7 +71,7 @@ export interface IRFormBody {
 }
 
 export interface IRDeclaredBody {
-  /** Undefined when only `@file` was given */
+  /** Undefined when only `@formFile` was given */
   contentType?: string;
   schema?: any;
   description?: string;

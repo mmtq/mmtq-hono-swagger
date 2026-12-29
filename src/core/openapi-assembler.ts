@@ -209,14 +209,14 @@ export function assembleOpenAPI(routes: IRRoute[], config: AssembleConfig, extra
 // Request body
 // ---------------------------------------------------------------------------
 
-/** JSDoc (`@body`, `@file`) wins, then the validator, then a form the handler reads itself. */
+/** JSDoc (`@body`, `@formFile`) wins, then the validator, then a form the handler reads itself. */
 function buildRequestBody(route: IRRoute, doc: OpenAPIV3.Document): OpenAPIV3.RequestBodyObject | undefined {
   const declared = route.declaredBody;
   const validated = route.requestBody ? resolveSchema(route.requestBody, doc) : undefined;
   if (declared) {
     let { schema, contentType } = declared;
     if (!contentType) {
-      // Only `@file` was given: the files come on top of the fields that are known
+      // Only `@formFile` was given: the files come on top of the fields that are known
       contentType = 'multipart/form-data';
       if (schema === undefined) {
         schema = validated !== undefined && route.requestBodyType === 'form'

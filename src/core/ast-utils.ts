@@ -233,6 +233,7 @@ function evaluate(raw: Node, depth: number, argumentOf?: ArgumentLookup): EvalRe
 
   if (Node.isPrefixUnaryExpression(node)) {
     const operand = evaluate(node.getOperand(), depth + 1, argumentOf);
+    if (node.getOperatorToken() === SyntaxKind.ExclamationToken) return operand === NOT_STATIC ? NOT_STATIC : !operand;
     if (typeof operand === 'number') {
       if (node.getOperatorToken() === SyntaxKind.MinusToken) return -operand;
       if (node.getOperatorToken() === SyntaxKind.PlusToken) return operand;
@@ -259,6 +260,18 @@ function evaluate(raw: Node, depth: number, argumentOf?: ArgumentLookup): EvalRe
       return String(left) + String(right);
     }
     return NOT_STATIC;
+  }
+
+  if (Node.isBinaryExpression(node)) {
+    // `mode === 'admin'`
+    const operator = node.getOperatorToken().getKind();
+    if (operator === SyntaxKind.EqualsEqualsEqualsToken || operator === SyntaxKind.ExclamationEqualsEqualsToken) {
+      const left = evaluate(node.getLeft(), depth + 1, argumentOf);
+      const right = evaluate(node.getRight(), depth + 1, argumentOf);
+      const comparable = (value: EvalResult) => value === null || ['string', 'number', 'boolean'].includes(typeof value);
+      if (!comparable(left) || !comparable(right)) return NOT_STATIC;
+      return (left === right) === (operator === SyntaxKind.EqualsEqualsEqualsToken);
+    }
   }
 
   if (Node.isArrayLiteralExpression(node)) {

@@ -225,7 +225,7 @@ describe('form bodies read by the handler or its helpers', () => {
   });
 });
 
-describe('@body and @file', () => {
+describe('@body and @formFile', () => {
   const { doc, result } = scan({
     'app.ts': `${HEADER}
       const Import = z.object({ campusId: z.number() });
@@ -233,13 +233,13 @@ describe('@body and @file', () => {
       /**
        * Import
        * @body multipart/form-data {Import}
-       * @file file The CSV to import
-       * @file [logo]
+       * @formFile file The CSV to import
+       * @formFile [logo]
        */
       app.post('/import', async (c) => c.json({ raw: (await c.req.raw.arrayBuffer()).byteLength }));
       /** @body {Import} The options */
       app.post('/json', zValidator('json', z.object({ other: z.string() })), (c) => c.json({ ok: true }));
-      /** @file scan */
+      /** @formFile scan */
       app.post('/file-only', (c) => c.json({ ok: true }));
       /** @body text/csv */
       app.post('/csv', (c) => c.json({ ok: true }));

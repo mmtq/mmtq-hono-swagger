@@ -236,11 +236,11 @@ function parseHints(comment: string, node: Node, diagnostics?: Diagnostic[]): JS
         hints.body = { contentType: match[1]?.toLowerCase(), schemaName: match[2] || undefined, description: match[3].trim() || undefined };
         break;
       }
-      case 'file': {
-        // `@file name description`, or `@file [name]` for an optional file
+      case 'formfile': {
+        // `@formFile name description`, or `@formFile [name]` for an optional file
         const match = text.match(/^(\[)?([\w$.-]+)\]?(?:\s+(?:-\s*)?([\s\S]+))?$/);
         if (!match) {
-          warn(`Invalid @file "${text}". Expected "@file <field name> [description]".`);
+          warn(`Invalid @formFile "${text}". Expected "@formFile <field name> [description]".`);
           break;
         }
         hints.files = [...(hints.files ?? []), { name: match[2], required: !match[1], description: match[3]?.trim() || undefined }];

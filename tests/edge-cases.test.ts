@@ -140,7 +140,11 @@ describe('form edge cases', () => {
       app.post('/json', async (c) => c.json(Title.parse(await c.req.json())));
       /** @file Users routes */
       app.get('/overview', (c) => c.json(1));
-      /** @file avatar */
+      /** @file Users routes */
+      app.post('/overview', (c) => c.json(1));
+      /** @formFile avatar */
+      app.get('/get-file', (c) => c.json(1));
+      /** @formFile avatar */
       app.post('/file-and-validator', zValidator('form', Title), (c) => c.json(1));
       /** @body {Title} */
       app.post('/validated', zValidator('json', Title), (c) => c.json(1));`,
@@ -163,12 +167,17 @@ describe('form edge cases', () => {
     expect((doc.paths['/json']!.post as any).requestBody).toBeUndefined();
   });
 
-  it('never gives a GET route a body: @file is also the standard tag for a file overview', () => {
+  it('leaves @file alone: it is the standard tag for a file overview', () => {
     expect(doc.paths['/overview']!.get!.requestBody).toBeUndefined();
-    expect(result.diagnostics!.some(d => d.level === 'info' && d.message.includes('@file'))).toBe(true);
+    expect(doc.paths['/overview']!.post!.requestBody).toBeUndefined();
   });
 
-  it('adds @file to the fields of a form validator, and keeps the validator 400', () => {
+  it('never gives a GET route a body', () => {
+    expect(doc.paths['/get-file']!.get!.requestBody).toBeUndefined();
+    expect(result.diagnostics!.filter(d => d.level === 'info' && d.message.includes('@formFile were ignored'))).toHaveLength(1);
+  });
+
+  it('adds @formFile to the fields of a form validator, and keeps the validator 400', () => {
     expect(form('/file-and-validator')).toEqual({ type: 'object', properties: { title: { type: 'string' }, avatar: FILE }, required: ['title', 'avatar'] });
     expect(Object.keys(doc.paths['/validated']!.post!.responses).sort()).toEqual(['200', '400']);
   });
@@ -220,5 +229,124 @@ describe('response edge cases', () => {
     expect(content('/either')['text/csv']).toEqual(csv);
     expect(content('/either')['application/json'].schema.properties).toEqual({ at: DATE });
     expect(content('/computed')).toEqual({ 'application/octet-stream': { schema: FILE } });
+  });
+});
+
+describe('fields added conditionally', () => {
+  const { doc, result } = scan({
+    'app.ts': `${HEADER}
+      const known = (admin: boolean) => ({ a: z.string(), ...(admin ? { b: z.string() } : { c: z.string() }) });
+      const and = (admin: boolean) => ({ a: z.string(), ...(admin && { b: z.string() }) });
+      const negated = (admin: boolean) => ({ ...(!admin ? { b: z.string() } : {}) });
+      const byMode = (mode: 'admin' | 'user') => ({ ...(mode === 'admin' ? { b: z.string() } : undefined) });
+      const flag = process.env.FLAG === 'true';
+      const nested = () => ({ ...(flag ? { b: z.string() } : {}) });
+      const v = <T extends z.ZodTypeAny>(schema: T) => zValidator('query', schema);
+      const app = new Hono();
+      app.get('/true', v(z.object({ ...known(true) })), (c) => c.text(''));
+      app.get('/false', v(z.object({ ...known(false) })), (c) => c.text(''));
+      app.get('/and', v(z.object({ ...and(true) })), (c) => c.text(''));
+      app.get('/and-false', v(z.object({ ...and(false) })), (c) => c.text(''));
+      app.get('/negated', v(z.object({ ...negated(false) })), (c) => c.text(''));
+      app.get('/mode', v(z.object({ ...byMode('admin') })), (c) => c.text(''));
+      app.get('/unknown', v(z.object({ a: z.string(), ...(flag ? { b: z.string() } : {}) })), (c) => c.text(''));
+      app.get('/unknown-and', v(z.object({ a: z.string(), ...(flag && { b: z.string() }) })), (c) => c.text(''));
+      app.get('/unknown-nested', v(z.object({ ...nested() })), (c) => c.text(''));
+      app.get('/both', v(z.object({ ...(flag ? { a: z.string(), b: z.number() } : { a: z.string(), b: z.string() }) })), (c) => c.text(''));
+      app.get('/override', v(z.object({ a: z.string(), ...(flag ? { a: z.number() } : {}) })), (c) => c.text(''));
+      app.get('/definite', v(z.object({ ...(flag ? { a: z.number() } : {}), a: z.string() })), (c) => c.text(''));
+      app.get('/optional-override', v(z.object({ a: z.string(), ...{ a: z.string().optional() } })), (c) => c.text(''));`,
+  });
+  const get = (path: string) => doc.paths[path]!.get as any;
+  const fields = (path: string) => params(get(path)).map(([name, , required]: any) => (required ? name : `${name}?`));
+
+  it('uses the branch that applies when the condition is known', () => {
+    expect(fields('/true')).toEqual(['a', 'b']);
+    expect(fields('/false')).toEqual(['a', 'c']);
+    expect(fields('/and')).toEqual(['a', 'b']);
+    expect(fields('/and-false')).toEqual(['a']);
+    expect(fields('/negated')).toEqual(['b']);
+    expect(fields('/mode')).toEqual(['b']);
+  });
+
+  it('documents the fields as optional when it is not', () => {
+    expect(fields('/unknown')).toEqual(['a', 'b?']);
+    expect(fields('/unknown-and')).toEqual(['a', 'b?']);
+    expect(fields('/unknown-nested')).toEqual(['b?']);
+  });
+
+  it('combines a field that both branches, or an earlier field, define', () => {
+    const either = { anyOf: [{ type: 'number' }, { type: 'string' }] };
+    expect(fields('/both')).toEqual(['a', 'b']);
+    expect(schemaOf(get('/both'), 'a')).toEqual({ type: 'string' });
+    expect(schemaOf(get('/both'), 'b')).toEqual(either);
+    expect(fields('/override')).toEqual(['a']);
+    expect(schemaOf(get('/override'), 'a')).toEqual({ anyOf: [{ type: 'string' }, { type: 'number' }] });
+    expect(fields('/definite')).toEqual(['a']);
+    expect(schemaOf(get('/definite'), 'a')).toEqual({ type: 'string' });
+    expect(fields('/optional-override')).toEqual(['a?']);
+  });
+
+  it('reports nothing', () => {
+    expect(result.diagnostics!.filter(d => d.level === 'warning')).toEqual([]);
+  });
+});
+
+describe('new Response()', () => {
+  const { doc } = scan({
+    'app.ts': `${HEADER}
+      import type { Context } from 'hono';
+      const user = { id: 1, at: new Date() };
+      const helper = (c: Context, found: boolean) => {
+        if (!found) return c.json({ message: 'no' }, 404);
+        return new Response('a,b', { headers: { 'Content-Type': 'text/csv' } });
+      };
+      const guard = async (c: Context, next: () => Promise<void>) => { if (!c.req.header('x')) return new Response('no', { status: 403 }); await next(); };
+      const app = new Hono();
+      app.get('/csv', () => new Response('a,b', { headers: { 'Content-Type': 'text/csv; charset=utf-8' } }));
+      app.get('/status', () => new Response('gone', { status: 410 }));
+      app.get('/headers', () => new Response('a', { status: 200, headers: new Headers({ 'content-type': 'text/csv' }) }));
+      app.get('/variable', () => { const res = new Response('a', { headers: { 'Content-Type': 'text/csv' } }); return res; });
+      app.get('/either', (c) => c.req.query('x') ? new Response('a', { status: 202 }) : c.json({ ok: true }));
+      app.get('/empty', () => new Response(null, { status: 204 }));
+      app.get('/json', () => new Response(JSON.stringify(user), { headers: { 'Content-Type': 'application/json' } }));
+      app.get('/static-json', () => Response.json(user, { status: 201 }));
+      app.get('/helper', (c) => helper(c, true));
+      app.get('/guard', guard, (c) => c.json({ ok: true }));
+      app.get('/proxy', async () => { const res = await fetch('https://example.com'); return new Response(res.body, res); });
+      app.get('/bytes', () => new Response(new ArrayBuffer(1)));
+      app.get('/not-returned', (c) => { const other = new Response('x', { status: 418 }); return c.json({ ok: other.ok }); });
+      app.get('/callback', (c) => { const make = () => { return new Response('x', { status: 418 }); }; return c.json({ n: make.length }); });`,
+  });
+  const responses = (path: string) => (doc.paths[path]!.get as any).responses;
+  const TEXT = { schema: { type: 'string' } };
+  const USER = { schema: { type: 'object', properties: { id: { type: 'number' }, at: { type: 'string', format: 'date-time' } }, required: ['id', 'at'] } };
+
+  it('documents the status and content type', () => {
+    for (const path of ['/csv', '/headers', '/variable']) expect(responses(path)['200'].content, path).toEqual({ 'text/csv': TEXT });
+    expect(Object.keys(responses('/status'))).toEqual(['410']);
+    expect(responses('/status')['410'].content).toEqual({ 'text/plain': TEXT });
+    expect(Object.keys(responses('/empty'))).toEqual(['204']);
+    expect(responses('/empty')['204'].content).toBeUndefined();
+    expect(responses('/bytes')['200'].content).toEqual({ 'application/octet-stream': { schema: FILE } });
+  });
+
+  it('documents the data of a JSON response', () => {
+    expect(responses('/json')['200'].content).toEqual({ 'application/json': USER });
+    expect(Object.keys(responses('/static-json'))).toEqual(['201']);
+    expect(responses('/static-json')['201'].content).toEqual({ 'application/json': USER });
+  });
+
+  it('works next to c.json(), in helpers and in middleware', () => {
+    expect(Object.keys(responses('/either'))).toEqual(['200', '202']);
+    expect(Object.keys(responses('/helper'))).toEqual(['200', '404']);
+    expect(responses('/helper')['200'].content).toEqual({ 'text/csv': TEXT });
+    expect(Object.keys(responses('/guard'))).toEqual(['200', '403']);
+  });
+
+  it('does not guess about a proxied response, or one that is not returned', () => {
+    expect(responses('/proxy')).toEqual({ '200': { description: 'OK' } });
+    expect(Object.keys(responses('/not-returned'))).toEqual(['200']);
+    expect(Object.keys(responses('/callback'))).toEqual(['200']);
   });
 });

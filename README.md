@@ -95,8 +95,8 @@ Plain `c.json(data, status)` responses are documented too: their body schema is 
 - Handlers defined inline, as named functions, imported controllers, `factory.createHandlers(...)` and `createMiddleware(...)`
 - `zValidator` targets `json`, `form` (multipart / urlencoded, `z.instanceof(File)` becomes binary), `query`, `param`, `header` and `cookie`, including aliased imports, validators stored in variables, and your own wrapper functions (list extra names in `validators` if they are not found automatically)
 - Inputs read from the context and checked with Zod, `schema.parse(c.req.query('page'))`, and form uploads, in the handler or in helpers that receive `c` (see [Requests without a validator](#requests-without-a-validator))
-- Responses from `typed()`, `c.json`, `c.text`, `c.html`, `c.body`, `c.redirect`, `c.notFound` and `throw new HTTPException(status)`
-- Schemas imported from other files, re-exports, tsconfig path aliases (`@/schemas`), schema factories such as `paginated(UserSchema)`, functions that return fields (`z.object({ ...listQueryFields(['date']) })`), recursive `z.lazy` schemas, and both Zod 3 and Zod 4 APIs
+- Responses from `typed()`, `c.json`, `c.text`, `c.html`, `c.body`, `c.redirect`, `c.notFound`, `new Response(...)` and `throw new HTTPException(status)`
+- Schemas imported from other files, re-exports, tsconfig path aliases (`@/schemas`), schema factories such as `paginated(UserSchema)`, functions that return fields (`z.object({ ...listQueryFields(['date']) })`), fields added under a condition (`...(admin ? { role } : {})`, optional when the condition is not known at build time), recursive `z.lazy` schemas, and both Zod 3 and Zod 4 APIs
 
 Anything that cannot be resolved statically (for example a computed path) is reported by `generate` and `validate` instead of being guessed.
 
@@ -109,7 +109,7 @@ Anything that cannot be resolved statically (for example a computed path) is rep
 - `@public`: no authentication, overriding global or middleware security
 - `@response <status> [{SchemaName}] [description]`, e.g. `@response 404 {ErrorSchema} User not found`
 - `@body [content type] [{SchemaName}] [description]`: the request body, `application/json` unless you say otherwise. Replaces what was detected
-- `@file <field name> [description]`: a file in a `multipart/form-data` body; `@file [name]` for an optional one. Can be repeated, with or without `@body`. Both are ignored on `GET` and `HEAD` routes
+- `@formFile <field name> [description]`: a file in a `multipart/form-data` body; `@formFile [name]` for an optional one. Can be repeated, with or without `@body`. Both are ignored on `GET` and `HEAD` routes
 - `@deprecated`
 - `@openapi-ignore`: hides the route from the generated documentation
 - `@openapi-override <json>`: deep-merged into the generated operation
@@ -366,7 +366,7 @@ When an upload is too indirect to follow, state it:
 /**
  * Import days
  * @body multipart/form-data {ImportOptions}
- * @file file The CSV to import
+ * @formFile file The CSV to import
  */
 app.post('/days/import', importDays);
 ```
@@ -395,7 +395,7 @@ app.onError((err, c) => err instanceof AppError
 - **Status set with `c.status(201)`** before `c.json(...)` is used when it is in the same block as the response and no status is passed to `c.json`. It is read only where `c.json`, `c.text`, `c.html` or `c.body` is called in that same function. For a helper such as `ok(c, data)`, pass the status to the helper instead (`ok(c, data, 201)`): the status the call passes is the one documented.
 - **Middleware responses** (a 403 from a role check, a 429 from a rate limiter) are documented for middleware passed on the route by name (`app.get('/x', requireAdmin, handler)`). For middleware created by a call (`requireRole('admin')`) or applied with `app.use(...)`, add `@response 403 {...}` to the routes it protects.
 - **Validator hooks**: for `zValidator('json', Schema, (result, c) => { if (!result.success) return c.json({...}, 422) })` the hook's responses replace the generic 400.
-- **Other content types**: the `Content-Type` passed to `c.body(csv, 200, { 'Content-Type': 'text/csv' })` or set with `c.header('Content-Type', ...)` is documented, also in helpers. Without one, `c.body()` is `application/octet-stream`. A plain `new Response(...)` is not read: use `c.body()` or `@response`.
+- **Other content types**: the `Content-Type` passed to `c.body(csv, 200, { 'Content-Type': 'text/csv' })` or set with `c.header('Content-Type', ...)` is documented, also in helpers. Without one, `c.body()` is `application/octet-stream`. A returned `new Response(body, { status, headers })` or `Response.json(data)` is read the same way.
 - **Generic interfaces and classes** (`ApiResponse<T>`, `Paginated<T>`, `c.json<ApiResponse<User>>(...)`, `satisfies`) are documented with `T` filled in. Class instances are documented the way `JSON.stringify` outputs them: getters, methods and `#private` fields are left out, and `toJSON()` is respected.
 - **Thrown errors**: the status is read from `new AppError(404, ...)`, from subclasses (`super(404, ...)`) or from fields (`status = 404`). Errors thrown inside services the handler calls are found up to three calls deep. The body is whatever the closest `app.onError` returns for that status. Without `onError`, only `HTTPException` is documented (as text), because Hono answers every other error with a plain 500.
 - A thrown error whose status is only known at runtime, or one thrown deeper than three calls, is not documented. Add it with `@response 404 {ErrorSchema}`.

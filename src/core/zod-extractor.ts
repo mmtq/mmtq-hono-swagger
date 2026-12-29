@@ -82,6 +82,14 @@ export interface ZodExtractContext {
   diagnostics?: Diagnostic[];
 }
 
+/** The fields of a `z.object()`. */
+interface Shape {
+  properties: Record<string, any>;
+  required: string[];
+  /** Fields that are only there under a condition the generator cannot know, and whether they are required then. */
+  conditional?: Map<string, boolean>;
+}
+
 interface Converted {
   schema: any;
   /** Whether the value may be omitted from the parent object (`.optional()`, `.default()`, `.nullish()`) */
@@ -742,11 +750,21 @@ class Converter {
   // ---------------------------------------------------------------------------------
 
   /** Converts a z.object() shape argument (object literal, identifier pointing to one, spreads, getters). */
-  shape(raw: Node | undefined, depth = 0): { properties: Record<string, any>; required: string[] } {
+  shape(raw: Node | undefined, depth = 0): Shape {
     const properties: Record<string, any> = {};
     const required: string[] = [];
+    const conditional = new Map<string, boolean>();
     if (!raw || depth > 10) return { properties, required };
     const node = this.argumentFor(raw);
+
+    // `...(admin ? { role } : {})`, `...(admin && { role })`
+    if (Node.isConditionalExpression(node)) {
+      return this.conditionalShape(node.getCondition(), node.getWhenTrue(), node.getWhenFalse(), depth);
+    }
+    if (Node.isBinaryExpression(node) && node.getOperatorToken().getKind() === SyntaxKind.AmpersandAmpersandToken) {
+      return this.conditionalShape(node.getLeft(), node.getRight(), undefined, depth);
+    }
+    if (/^(undefined|null|false)$/.test(node.getText())) return { properties, required };
 
     if (Node.isCallExpression(node)) {
       // `...listQueryFields(['date'])`: a function that returns the fields
@@ -778,8 +796,25 @@ class Converter {
     for (const prop of node.getProperties()) {
       if (Node.isSpreadAssignment(prop)) {
         const spread = this.shape(prop.getExpression(), depth + 1);
-        Object.assign(properties, spread.properties);
-        for (const r of spread.required) if (!required.includes(r)) required.push(r);
+        for (const [field, schema] of Object.entries(spread.properties)) {
+          const idx = required.indexOf(field);
+          const requiredThen = spread.conditional?.get(field);
+          if (requiredThen === undefined) {
+            properties[field] = schema;
+            conditional.delete(field);
+            if (!spread.required.includes(field)) {
+              if (idx >= 0) required.splice(idx, 1);
+            } else if (idx < 0) required.push(field);
+          } else if (field in properties) {
+            // The earlier field stays when the condition does not apply
+            properties[field] = eitherSchema(properties[field], schema);
+            if (idx >= 0 && !requiredThen) required.splice(idx, 1);
+            if (conditional.has(field)) conditional.set(field, conditional.get(field)! && requiredThen);
+          } else {
+            properties[field] = schema;
+            conditional.set(field, requiredThen);
+          }
+        }
         continue;
       }
       const name = getPropertyName(prop);
@@ -794,6 +829,7 @@ class Converter {
       else continue;
 
       properties[name] = converted.schema;
+      conditional.delete(name);
       const idx = required.indexOf(name);
       if (converted.optional) {
         if (idx >= 0) required.splice(idx, 1);
@@ -801,11 +837,31 @@ class Converter {
         required.push(name);
       }
     }
-    return { properties, required };
+    return { properties, required, conditional };
+  }
+
+  /** The branch that applies, or both when the condition is not known: a field only one of them has is optional. */
+  private conditionalShape(condition: Node, whenTrue: Node, whenFalse: Node | undefined, depth: number): Shape {
+    const known = this.evaluate(condition);
+    if (known !== undefined) return this.shape(known ? whenTrue : whenFalse, depth + 1);
+
+    const a = this.shape(whenTrue, depth + 1);
+    const b = this.shape(whenFalse, depth + 1);
+    const properties: Record<string, any> = {};
+    const required: string[] = [];
+    const conditional = new Map<string, boolean>();
+    for (const name of Object.keys({ ...a.properties, ...b.properties })) {
+      const sides = [a, b].filter(side => name in side.properties);
+      properties[name] = sides.length === 2 ? eitherSchema(a.properties[name], b.properties[name]) : sides[0].properties[name];
+      const requiredThen = sides.every(side => side.conditional?.get(name) ?? side.required.includes(name));
+      if (sides.length < 2 || sides.some(side => side.conditional?.has(name))) conditional.set(name, requiredThen);
+      else if (requiredThen) required.push(name);
+    }
+    return { properties, required, conditional };
   }
 
   /** The fields returned by a user function that returns a plain object of schemas; undefined for any other call. */
-  private shapeOfCall(call: CallExpression, depth: number): { properties: Record<string, any>; required: string[] } | undefined {
+  private shapeOfCall(call: CallExpression, depth: number): Shape | undefined {
     const decl = depth > 10 ? undefined : resolveDeclaration(call.getExpression());
     if (!decl || !isFunctionDeclarationLike(decl)) return undefined;
     const fn = unwrapExpression(getValueExpression(decl) ?? decl);
@@ -815,7 +871,7 @@ class Converter {
     return this.withArguments(fn, call.getArguments(), call, () => {
       let node = this.argumentFor(returned);
       if (Node.isIdentifier(node)) node = unwrapExpression(getValueExpression(resolveDeclaration(node)) ?? node);
-      if (Node.isObjectLiteralExpression(node)) return this.shape(node, depth + 1);
+      if (Node.isObjectLiteralExpression(node) || Node.isConditionalExpression(node)) return this.shape(node, depth + 1);
       return Node.isCallExpression(node) ? this.shapeOfCall(node, depth + 1) : undefined;
     });
   }
@@ -1121,6 +1177,11 @@ function buildObject(properties: Record<string, any>, required: string[], additi
   if (required.length) schema.required = required;
   if (additionalProperties !== undefined) schema.additionalProperties = additionalProperties;
   return schema;
+}
+
+/** One of two schemas. */
+function eitherSchema(a: any, b: any): any {
+  return JSON.stringify(a) === JSON.stringify(b) ? a : unionOf([a, b]);
 }
 
 function mergeAllOf(parts: any[], registry?: SchemaRegistry): any {

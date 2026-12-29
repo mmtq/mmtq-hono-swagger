@@ -730,16 +730,16 @@ class HonoRouteExtractor {
     if (!form || form.schemas.length || form.fields.length || analysis.validators.some(v => v.target === 'form' || v.target === 'json')) return;
     this.diagnostics.push({
       level: 'info',
-      message: 'This route reads a form whose fields could not be determined: add "@body multipart/form-data {Schema}" and "@file <name>"',
+      message: 'This route reads a form whose fields could not be determined: add "@body multipart/form-data {Schema}" and "@formFile <name>"',
       ...describeLocation(call)
     });
   }
 
-  /** The request body stated with `@body` and `@file`. */
+  /** The request body stated with `@body` and `@formFile`. */
   private jsdocBody(call: CallExpression, hints: JSDocHints, methods: string[]): IRDeclaredBody | undefined {
     if (!hints.body && !hints.files) return undefined;
     if (!methods.some(hasBody)) {
-      this.diagnostics.push({ level: 'info', message: '@body and @file were ignored: a GET or HEAD route has no request body', ...describeLocation(call) });
+      this.diagnostics.push({ level: 'info', message: '@body and @formFile were ignored: a GET or HEAD route has no request body', ...describeLocation(call) });
       return undefined;
     }
     const files = (hints.files ?? []).map(f => ({
