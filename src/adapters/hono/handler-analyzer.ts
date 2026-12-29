@@ -4,6 +4,7 @@ import type { IRResponse, SecurityRequirement } from '../../core/ir';
 import { extractZodSchemaWithMeta, getSchemaName } from '../../core/zod-extractor';
 import type { ZodExtractContext } from '../../core/zod-extractor';
 import { typeToSchema, literalValuesOfType } from '../../core/type-to-schema';
+import { contentTypeSchema } from '../../core/content-type';
 import {
   unwrapExpression,
   resolveDeclaration,
@@ -11,12 +12,19 @@ import {
   getImportInfo,
   getCalleeNames,
   evaluateStatic,
+  evaluateStaticString,
   nodeKey,
-  isFunctionLike
+  isFunctionLike,
+  resolveFunction,
+  statusesPassedTo,
+  STATUS_NAMES
 } from '../../core/ast-utils';
 import { extractValidator } from './validator-extractor';
 import type { ExtractedValidator } from './validator-extractor';
 import type { SecurityResolver } from '../../core/security';
+import { isWebResponse, objectLiteral, propertyOf, setBefore, statusSetBefore, statusesOf, webResponseStatuses } from './response-status';
+import { collectInputs } from './input-extractor';
+import type { HandlerInputs } from './input-extractor';
 
 export interface HandlerAnalysisOptions {
   zod: ZodExtractContext;
@@ -37,6 +45,8 @@ export interface HandlerAnalysis {
   security?: SecurityRequirement[];
   /** A validator hook answers failed validation itself, so the generic 400 is not what the API sends. */
   validationHandled?: boolean;
+  /** Inputs read from the context and checked with Zod, without a validator. */
+  inputs?: HandlerInputs[];
 }
 
 /** An error thrown with a known HTTP status. Turned into responses using the app's `onError` handler. */
@@ -52,6 +62,11 @@ export interface ThrownError {
 export interface ErrorHandlerResponse {
   statuses: number[] | 'any';
   response: IRResponse;
+}
+
+/** A response, with the context method that sent it when its type does not show the content type. */
+interface FoundResponse extends IRResponse {
+  sentWith?: 'text' | 'body';
 }
 
 interface HandlerItem {
@@ -96,6 +111,7 @@ export function analyzeHandlers(args: Node[], options: HandlerAnalysisOptions): 
     if (isFunctionLike(node)) {
       result.responses.push(...collectResponses(node, options));
       result.thrown!.push(...collectThrownErrors(node));
+      (result.inputs ??= []).push(collectInputs(node, options.zod));
     }
   }
   return result;
@@ -155,8 +171,8 @@ function expandHandler(origin: Node, raw: Node, out: HandlerItem[], depth: numbe
  * The first parameter of the handler is the Hono Context; only calls on *that* parameter are considered,
  * so `map.get()`, `fetch().json()` etc. are never mistaken for responses.
  */
-export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxIndex = 0, depth = 0, visited = new Set<string>()): IRResponse[] {
-  const responses: IRResponse[] = [];
+export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxIndex = 0, depth = 0, visited = new Set<string>()): FoundResponse[] {
+  const responses: FoundResponse[] = [];
   visited.add(nodeKey(fn));
   const params = (fn as any).getParameters?.() as Node[] | undefined;
   const ctxParam = params?.[ctxIndex];
@@ -172,20 +188,17 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     return !!decl && Node.isParameterDeclaration(decl) && nodeKey(decl) === ctxKey;
   };
 
-  // `c.status(201); return c.json(body)`: the status set earlier in a block that also holds the response.
-  const statusSetBefore = (call: CallExpression): number[] | undefined => {
-    let found: number[] | undefined;
-    for (const other of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
-      const callee = unwrapExpression(other.getExpression());
-      if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'status' || !isCtx(callee.getExpression())) continue;
-      const statement = other.getParent();
-      if (!statement || !Node.isExpressionStatement(statement) || statement.getEnd() > call.getStart()) continue;
-      const block = statement.getParent();
-      if (!block || !block.getDescendants().includes(call)) continue;
-      const statuses = statusesOf(other.getArguments()[0]);
-      if (statuses) found = statuses;
-    }
-    return found;
+  const statusBefore = (call: CallExpression) => statusSetBefore(fn, isCtx, call);
+  /**
+   * From the headers passed to `c.body(data, 200, headers)` / `c.body(data, { headers })`, or `c.header('Content-Type', ...)`.
+   * `c.text()` and `c.html()` replace any content type but the one in their third argument.
+   */
+  const contentTypeOf = (call: CallExpression, method: string): string | undefined => {
+    const args = call.getArguments();
+    if (method === 'text' || method === 'html') return contentTypeIn(args[2]);
+    return contentTypeIn(args[2])
+      ?? contentTypeIn(propertyOf(args[1], 'headers'))
+      ?? setBefore(fn, isCtx, call, 'header', ([name, value]) => (evaluateStaticString(name)?.toLowerCase() === 'content-type' ? mediaType(evaluateStaticString(value)) : undefined));
   };
 
   for (const call of fn.getDescendantsOfKind(SyntaxKind.CallExpression)) {
@@ -226,7 +239,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     const method = callee.getName();
     switch (method) {
       case 'json': {
-        const statuses = statusesOf(args[1]) ?? statusSetBefore(call) ?? [200];
+        const statuses = statusesOf(args[1]) ?? statusBefore(call) ?? [200];
         // c.json<ApiResponse<User>>(...) documents the declared type, not the literal's narrower type
         const typeArg = call.getTypeArguments()[0];
         const jsonSchema = !infer ? undefined : typeArg ? safeTypeToSchema(typeArg) : args[0] ? safeTypeToSchema(args[0]) : undefined;
@@ -242,24 +255,27 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
       }
       case 'text':
       case 'html': {
-        for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
+        for (const status of statusesOf(args[1]) ?? statusBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
             schema: { jsonSchema: { type: 'string' }, isAnonymous: true },
-            contentType: method === 'text' ? 'text/plain' : 'text/html',
-            source: 'inferred'
+            contentType: contentTypeOf(call, method) ?? (method === 'text' ? 'text/plain' : 'text/html'),
+            source: 'inferred',
+            ...(method === 'text' ? { sentWith: 'text' as const } : {})
           });
         }
         break;
       }
       case 'body': {
         const isNull = args[0] && unwrapExpression(args[0]).getKind() === SyntaxKind.NullKeyword;
-        for (const status of statusesOf(args[1]) ?? statusSetBefore(call) ?? [200]) {
+        const contentType = contentTypeOf(call, method) ?? 'application/octet-stream';
+        for (const status of statusesOf(args[1]) ?? statusBefore(call) ?? [200]) {
           responses.push({
             statusCode: status,
-            schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: { type: 'string', format: 'binary' }, isAnonymous: true },
-            contentType: isNull ? undefined : 'application/octet-stream',
-            source: 'inferred'
+            schema: isNull || status === 204 || status === 304 ? undefined : { jsonSchema: contentTypeSchema(contentType), isAnonymous: true },
+            contentType: isNull ? undefined : contentType,
+            source: 'inferred',
+            sentWith: 'body'
           });
         }
         break;
@@ -274,7 +290,9 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
         break;
       case 'newResponse':
         for (const status of statusesOf(args[1]) ?? [200]) {
-          responses.push({ statusCode: status, source: 'inferred' });
+          const contentType = contentTypeOf(call, method);
+          const schema = contentType && args[0]?.getKind() !== SyntaxKind.NullKeyword ? { jsonSchema: contentTypeSchema(contentType), isAnonymous: true } : undefined;
+          responses.push({ statusCode: status, schema, contentType: schema && contentType, source: 'inferred', sentWith: 'body' });
         }
         break;
       default:
@@ -282,7 +300,76 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
     }
   }
 
+  responses.push(...returnedResponses(fn, infer));
   return responses;
+}
+
+/**
+ * Web standard responses the function returns itself: `return new Response(csv, { headers })`, `Response.json(data)`.
+ * One that is built for another purpose, or in a nested function, is not a response of the route.
+ */
+function returnedResponses(fn: Node, infer: boolean): IRResponse[] {
+  const out: IRResponse[] = [];
+  const add = (raw: Node | undefined, depth = 0): void => {
+    let node = raw && unwrapExpression(raw);
+    while (Node.isAwaitExpression(node)) node = unwrapExpression(node.getExpression());
+    if (!node || depth > 5) return;
+    if (Node.isConditionalExpression(node)) {
+      add(node.getWhenTrue(), depth + 1);
+      add(node.getWhenFalse(), depth + 1);
+    } else if (Node.isIdentifier(node)) {
+      const decl = resolveDeclaration(node);
+      if (Node.isVariableDeclaration(decl)) add(decl.getInitializer(), depth + 1);
+    } else if (Node.isNewExpression(node) && isWebResponse(node.getExpression())) {
+      const [body, init] = node.getArguments();
+      for (const status of webResponseStatuses(node) ?? []) out.push(webResponse(status, body, init, infer));
+    } else if (Node.isCallExpression(node)) {
+      const callee = unwrapExpression(node.getExpression());
+      if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== 'json' || !isWebResponse(callee.getExpression())) return;
+      const [data] = node.getArguments();
+      const jsonSchema = infer && data ? safeTypeToSchema(data) : undefined;
+      for (const status of webResponseStatuses(node) ?? []) {
+        out.push({
+          statusCode: status,
+          schema: jsonSchema !== undefined ? { jsonSchema, isAnonymous: true } : undefined,
+          contentType: 'application/json',
+          source: 'inferred'
+        });
+      }
+    }
+  };
+  const body = Node.isArrowFunction(fn) ? fn.getBody() : undefined;
+  if (body && !Node.isBlock(body)) add(body);
+  for (const statement of fn.getDescendantsOfKind(SyntaxKind.ReturnStatement)) {
+    if (statement.getFirstAncestor(isFunctionLike) === fn) add(statement.getExpression());
+  }
+  return out;
+}
+
+/** `new Response(body, init)` for one of the statuses it can have. */
+function webResponse(status: number, body: Node | undefined, init: Node | undefined, infer: boolean): IRResponse {
+  const node = body && unwrapExpression(body);
+  const unknown: IRResponse = { statusCode: status, source: 'inferred' };
+  if (!node || node.getKind() === SyntaxKind.NullKeyword || node.getText() === 'undefined' || status === 204 || status === 304) return unknown;
+  // `new Response(res.body, res)`: the type is whatever the other response has
+  if (init && !objectLiteral(init)) return unknown;
+
+  let headers = propertyOf(init, 'headers');
+  const wrapped = headers && unwrapExpression(headers);
+  if (Node.isNewExpression(wrapped)) headers = wrapped.getArguments()[0]; // new Headers({ ... })
+  const contentType = contentTypeIn(headers) ?? (headers ? undefined : isText(node) ? 'text/plain' : 'application/octet-stream');
+  if (!contentType) return unknown;
+
+  // `new Response(JSON.stringify(data), ...)`
+  const data = Node.isCallExpression(node) && node.getExpression().getText() === 'JSON.stringify' ? node.getArguments()[0] : undefined;
+  const jsonSchema = (infer && /json$/.test(contentType) && data && safeTypeToSchema(data)) || contentTypeSchema(contentType);
+  return { statusCode: status, schema: { jsonSchema, isAnonymous: true }, contentType, source: 'inferred' };
+}
+
+function isText(node: Node): boolean {
+  const type = node.getType();
+  const members = (type.isUnion() ? type.getUnionTypes() : [type]).filter(t => !t.isNull() && !t.isUndefined());
+  return members.length > 0 && members.every(t => t.isString() || t.isStringLiteral() || t.isTemplateLiteral());
 }
 
 /**
@@ -290,7 +377,7 @@ export function collectResponses(fn: Node, options: HandlerAnalysisOptions, ctxI
  * (what the RPC client uses), so a helper that returns it carries its body and status in its return type, generics
  * included. Helpers declared as returning a plain `Response` are followed into their body instead.
  */
-function helperResponses(call: CallExpression, ctxArg: number, options: HandlerAnalysisOptions, depth: number, visited: Set<string>): IRResponse[] {
+function helperResponses(call: CallExpression, ctxArg: number, options: HandlerAnalysisOptions, depth: number, visited: Set<string>): FoundResponse[] {
   let returnType: Type | undefined;
   try {
     returnType = call.getReturnType();
@@ -305,17 +392,28 @@ function helperResponses(call: CallExpression, ctxArg: number, options: HandlerA
     // inference of the status). Read it from the helper's body instead.
     const statuses = body().map(r => Number(r.statusCode)).filter(n => n >= 100 && n <= 599);
     return statuses.length ? [...new Set(statuses)] : undefined;
+  }, (status, sentWith) => {
+    // The type does not say which content type `c.body()` / `c.text()` sends: read it from the helper's body
+    const raw = body().filter(r => r.contentType && r.sentWith === sentWith);
+    const sameStatus = raw.filter(r => Number(r.statusCode) === status);
+    if (sameStatus.length) return sameStatus;
+    return new Set(raw.map(r => r.contentType)).size === 1 ? [raw[0]] : [];
   });
   if (fromType) return fromType;
   return isResponseLike(returnType) ? body() : [];
 }
 
-function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => number[] | undefined): IRResponse[] | undefined {
+function typedResponsesOf(
+  type: Type,
+  call: CallExpression,
+  bodyStatuses: () => number[] | undefined,
+  rawResponses: (status: number, sentWith: 'text' | 'body') => IRResponse[]
+): FoundResponse[] | undefined {
   const members = unwrapPromise(type);
   const typed = members.filter(m => m.getProperty('_status') && m.getProperty('_format'));
   if (!typed.length) return undefined;
 
-  const out: IRResponse[] = [];
+  const out: FoundResponse[] = [];
   for (const member of typed) {
     const statusType = member.getProperty('_status')!.getTypeAtLocation(call);
     let statuses = literalValuesOfType(statusType)?.filter((v): v is number => typeof v === 'number');
@@ -331,7 +429,7 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
       if (hit !== undefined) statuses = [hit];
     }
     const format = literalValuesOfType(member.getProperty('_format')!.getTypeAtLocation(call))?.[0];
-    const dataType = member.getProperty('_data')?.getTypeAtLocation(call);
+    const dataType = sentType(member) ?? member.getProperty('_data')?.getTypeAtLocation(call);
     let schema: any;
     if (dataType && !dataType.isNever()) {
       try {
@@ -342,11 +440,16 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
     }
     for (const status of statuses) {
       if (format === 'text') {
-        out.push({ statusCode: status, schema: { jsonSchema: { type: 'string' }, isAnonymous: true }, contentType: 'text/plain', source: 'inferred' });
+        const types = rawResponses(status, 'text').map(r => r.contentType);
+        for (const contentType of types.length ? types : ['text/plain']) {
+          out.push({ statusCode: status, schema: { jsonSchema: { type: 'string' }, isAnonymous: true }, contentType, source: 'inferred', sentWith: 'text' });
+        }
       } else if (format === 'json') {
         out.push({ statusCode: status, schema: schema !== undefined ? { jsonSchema: schema, isAnonymous: true } : undefined, contentType: 'application/json', source: 'inferred' });
       } else {
-        out.push({ statusCode: status, source: 'inferred' });
+        const raw = format === 'body' && status !== 204 && status !== 304 ? rawResponses(status, 'body') : [];
+        for (const { schema: rawSchema, contentType } of raw) out.push({ statusCode: status, schema: rawSchema, contentType, source: 'inferred', sentWith: 'body' });
+        if (!raw.length) out.push({ statusCode: status, source: 'inferred' });
       }
     }
   }
@@ -354,26 +457,11 @@ function typedResponsesOf(type: Type, call: CallExpression, bodyStatuses: () => 
 }
 
 /**
- * Status codes written as literals in a helper call: `fail(c, 'x', 404)` or `ApiResponse(c, { code: 404, message })`
- * (object properties named status, statusCode or code).
+ * The type given to `c.json()`. `_data` holds what is left after Hono's `JSONParsed<T>`, where a Date is already a plain
+ * `string` and `unknown` is any JSON value; the alias `JSONRespondReturn<T, Status>` still has the original `T`.
  */
-function statusesPassedTo(call: CallExpression): number[] {
-  const out: number[] = [];
-  const isStatus = (v: unknown): v is number => typeof v === 'number' && v >= 100 && v <= 599;
-  for (const arg of call.getArguments()) {
-    const node = unwrapExpression(arg);
-    if (Node.isObjectLiteralExpression(node)) {
-      for (const prop of node.getProperties()) {
-        if (!Node.isPropertyAssignment(prop) || !(STATUS_NAMES.has(prop.getName()) || prop.getName() === 'code')) continue;
-        const value = prop.getInitializer() ? evaluateStatic(prop.getInitializer()!) : undefined;
-        if (isStatus(value)) out.push(value);
-      }
-      continue;
-    }
-    const value = evaluateStatic(arg);
-    if (isStatus(value)) out.push(value);
-  }
-  return out;
+function sentType(response: Type): Type | undefined {
+  return response.getAliasSymbol()?.getName() === 'JSONRespondReturn' ? response.getAliasTypeArguments()[0] : undefined;
 }
 
 function unwrapPromise(type: Type): Type[] {
@@ -390,27 +478,10 @@ function isResponseLike(type: Type): boolean {
   return unwrapPromise(type).some(t => t.isAny() || t.getSymbol()?.getName() === 'Response' || (t.isIntersection() && t.getIntersectionTypes().some(i => i.getSymbol()?.getName() === 'Response')));
 }
 
-/** The function a callee refers to, if it is user code (not a library or declaration file). */
-function resolveFunction(callee: Node): Node | undefined {
-  const target = unwrapExpression(callee);
-  if (!Node.isIdentifier(target) && !Node.isPropertyAccessExpression(target)) return undefined;
-  const decl = resolveDeclaration(target);
-  if (!decl) return undefined;
-  const fn = isFunctionLike(decl) ? decl : (() => {
-    const value = getValueExpression(decl);
-    return value && isFunctionLike(unwrapExpression(value)) ? unwrapExpression(value) : undefined;
-  })();
-  if (!fn) return undefined;
-  const file = fn.getSourceFile();
-  if (file.isDeclarationFile() || file.getFilePath().includes('/node_modules/')) return undefined;
-  return fn;
-}
-
 // ---------------------------------------------------------------------------
 // Thrown errors
 // ---------------------------------------------------------------------------
 
-const STATUS_NAMES = new Set(['status', 'statusCode', 'httpStatus', 'httpStatusCode']);
 const MAX_THROW_DEPTH = 3;
 
 /**
@@ -617,37 +688,6 @@ function isInsideTypedCall(call: CallExpression, names: Set<string>): boolean {
   return isTypedHelper(callee, names);
 }
 
-/** Possible status codes of a status argument: literal, constant, enum, `{ status: 201 }`, or a literal-union type. */
-export function statusesOf(node: Node | undefined): number[] | undefined {
-  if (!node) return undefined;
-  const value = evaluateStatic(node);
-  if (typeof value === 'number') return [value];
-  if (typeof value === 'string' && /^\d{3}$/.test(value)) return [Number(value)];
-  if (value && typeof value === 'object' && !Array.isArray(value) && typeof (value as any).status === 'number') {
-    return [(value as any).status];
-  }
-  const target = unwrapExpression(node);
-  if (Node.isObjectLiteralExpression(target)) {
-    const statusProp = target.getProperty('status');
-    if (statusProp && Node.isPropertyAssignment(statusProp)) return statusesOf(statusProp.getInitializer());
-    return undefined;
-  }
-  // `status as 201` asserts the status even when `status` itself is typed as any status code
-  return statusesOfType(node) ?? (target !== node ? statusesOfType(target) : undefined);
-}
-
-/** Status codes of a literal (union) type; a union of more than 10 codes (e.g. ContentfulStatusCode) is "unknown". */
-function statusesOfType(node: Node): number[] | undefined {
-  try {
-    const literals = literalValuesOfType(node.getType());
-    const numbers = literals?.filter((v): v is number => typeof v === 'number');
-    if (numbers && numbers.length && numbers.length === literals!.length && numbers.length <= 10) return numbers;
-  } catch {
-    // ignore
-  }
-  return undefined;
-}
-
 function safeTypeToSchema(node: Node): any {
   try {
     return typeToSchema(node.getType(), node);
@@ -656,3 +696,11 @@ function safeTypeToSchema(node: Node): any {
   }
 }
 
+/** The media type in `{ 'Content-Type': 'text/csv; charset=utf-8' }`; other headers may be computed at runtime. */
+function contentTypeIn(headers: Node | undefined): string | undefined {
+  return mediaType(evaluateStaticString(propertyOf(headers, 'content-type')));
+}
+
+function mediaType(value: string | undefined): string | undefined {
+  return value?.split(';')[0].trim().toLowerCase() || undefined;
+}

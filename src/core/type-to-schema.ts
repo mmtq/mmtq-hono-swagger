@@ -13,7 +13,7 @@ export function typeToSchema(type: Type, location: Node, maxDepth = 8): any {
 
 function convert(type: Type, location: Node, depth: number, maxDepth: number, seen: Set<Type>): any {
   if (depth > maxDepth) return {};
-  if (type.isAny() || type.isUnknown()) return {};
+  if (type.isAny() || type.isUnknown() || isAnyValue(type)) return {};
   if (type.isNull()) return { ...NULL_SCHEMA };
   if (type.isUndefined() || type.isVoid() || type.isNever()) return {};
 
@@ -39,6 +39,7 @@ function convert(type: Type, location: Node, depth: number, maxDepth: number, se
 
     let schema: any;
     if (!isBoolean && rest.length === 0) schema = {};
+    else if (isAnyStatusCode(rest)) schema = { type: 'integer' };
     else if (isBoolean && rest.length === 0) schema = { type: 'boolean' };
     else if (!isBoolean && rest.every(m => m.isStringLiteral())) schema = { type: 'string', enum: rest.map(m => m.getLiteralValue()) };
     else if (!isBoolean && rest.every(m => m.isNumberLiteral())) schema = { type: 'number', enum: rest.map(m => m.getLiteralValue()) };
@@ -55,7 +56,8 @@ function convert(type: Type, location: Node, depth: number, maxDepth: number, se
   }
 
   if (type.isIntersection()) {
-    const parts = type.getIntersectionTypes().map(t => convert(t, location, depth + 1, maxDepth, seen));
+    // `T & {}` (NonNullable<T>) is T
+    const parts = type.getIntersectionTypes().filter(t => !isAnyValue(t)).map(t => convert(t, location, depth + 1, maxDepth, seen));
     if (parts.every(p => p.type === 'object' && p.properties)) {
       const properties: Record<string, any> = {};
       const required = new Set<string>();
@@ -65,7 +67,7 @@ function convert(type: Type, location: Node, depth: number, maxDepth: number, se
       }
       return withRequired({ type: 'object', properties }, [...required]);
     }
-    return { allOf: parts };
+    return parts.length === 1 ? parts[0] : { allOf: parts };
   }
 
   if (type.isArray() || type.isReadonlyArray()) {
@@ -134,6 +136,28 @@ function convert(type: Type, location: Node, depth: number, maxDepth: number, se
     }
   }
   return {};
+}
+
+/**
+ * Types that accept any JSON value: Hono's recursive `JSONValue` (what `unknown` becomes in a response type), and the
+ * bare `{}` that `unknown ?? null` leaves. The type of an empty object literal is a real empty object.
+ */
+function isAnyValue(type: Type): boolean {
+  if (type.getAliasSymbol()?.getName() === 'JSONValue') return true;
+  if (!type.isAnonymous() || type.getText() !== '{}') return false;
+  return !(type.getObjectFlags() & ts.ObjectFlags.ObjectLiteral);
+}
+
+/** The members of Hono's `StatusCode`; -1 stands for "unofficial" codes. */
+const STATUS_CODES = new Set([
+  -1, 100, 101, 102, 103, 200, 201, 202, 203, 204, 205, 206, 207, 208, 226, 300, 301, 302, 303, 304, 305, 306, 307, 308,
+  400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 421, 422, 423, 424, 425, 426, 428, 429, 431, 451,
+  500, 501, 502, 503, 504, 505, 506, 507, 508, 510, 511
+]);
+
+/** A wide status type such as `ContentfulStatusCode`: listing every HTTP status says nothing about the value. */
+function isAnyStatusCode(members: Type[]): boolean {
+  return members.length > 10 && members.every(m => m.isNumberLiteral() && STATUS_CODES.has(m.getLiteralValue() as number));
 }
 
 function isClassMember(decl: Node): boolean {

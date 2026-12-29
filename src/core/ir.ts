@@ -27,6 +27,12 @@ export interface IRRoute {
   headerSchema?: IRSchema;
   paramSchema?: IRSchema;
   cookieSchema?: IRSchema;
+  /** Inputs read from the context without a validator. A validator that documents the same name wins. */
+  inferredParameters?: IRParameter[];
+  /** A form body read without a validator. Used when there is no `requestBody`. */
+  inferredForm?: IRFormBody;
+  /** Request body stated in JSDoc (`@body`, `@formFile`). Wins over everything else. */
+  declaredBody?: IRDeclaredBody;
   responses: IRResponse[];
   /** What the app's `onError` answers for a 401 (the body of the automatic 401 on protected operations). */
   unauthorized?: IRResponse[];
@@ -42,6 +48,36 @@ export interface IRSchema {
   jsonSchema: any;
   zodExpression?: string; // Optional, useful for debugging
   isAnonymous: boolean;
+}
+
+export interface IRParameter {
+  in: 'query' | 'path' | 'header';
+  name: string;
+  required: boolean;
+  schema: any;
+}
+
+export interface IRFormField {
+  name: string;
+  required: boolean;
+  schema: any;
+}
+
+export interface IRFormBody {
+  /** Object schemas the whole form is parsed with */
+  schemas: any[];
+  /** Object schemas only some requests are parsed with, e.g. one for each value of a `kind` field */
+  alternatives?: any[];
+  /** Files and fields read one by one */
+  fields: IRFormField[];
+}
+
+export interface IRDeclaredBody {
+  /** Undefined when only `@formFile` was given */
+  contentType?: string;
+  schema?: any;
+  description?: string;
+  files: IRFormField[];
 }
 
 export interface IRResponse {

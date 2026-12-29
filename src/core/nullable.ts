@@ -18,6 +18,11 @@ export function unionOf(options: any[]): any {
   return { anyOf: options };
 }
 
+/** One of two schemas. */
+export function eitherSchema(a: any, b: any): any {
+  return JSON.stringify(a) === JSON.stringify(b) ? a : unionOf([a, b]);
+}
+
 /** OpenAPI 3.0 has no `null` type: use `nullable: true`. */
 export function makeNullable(schema: any): any {
   if (!schema || typeof schema !== 'object') return { nullable: true };

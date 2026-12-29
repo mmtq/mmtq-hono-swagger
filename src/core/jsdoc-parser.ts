@@ -9,6 +9,19 @@ export interface JSDocResponseHint {
   description?: string;
 }
 
+export interface JSDocBodyHint {
+  contentType?: string;
+  /** Name of a schema in scope, written as `{SchemaName}` */
+  schemaName?: string;
+  description?: string;
+}
+
+export interface JSDocFileHint {
+  name: string;
+  required: boolean;
+  description?: string;
+}
+
 export interface JSDocHints {
   summary?: string;
   description?: string;
@@ -20,6 +33,8 @@ export interface JSDocHints {
   override?: any;
   operationId?: string;
   responses?: JSDocResponseHint[];
+  body?: JSDocBodyHint;
+  files?: JSDocFileHint[];
 }
 
 /**
@@ -210,6 +225,25 @@ function parseHints(comment: string, node: Node, diagnostics?: Diagnostic[]): JS
           schemaName: match[2] || undefined,
           description: match[3]?.trim() || undefined
         }];
+        break;
+      }
+      case 'body': {
+        const match = text.match(/^([\w.+-]+\/[\w.+*-]+)?\s*(?:\{([\w$.]+)\})?\s*(?:-\s*)?([\s\S]*)$/);
+        if (!match || (!match[1] && !match[2])) {
+          warn(`Invalid @body "${text}". Expected "@body [content type] [{SchemaName}] [description]".`);
+          break;
+        }
+        hints.body = { contentType: match[1]?.toLowerCase(), schemaName: match[2] || undefined, description: match[3].trim() || undefined };
+        break;
+      }
+      case 'formfile': {
+        // `@formFile name description`, or `@formFile [name]` for an optional file
+        const match = text.match(/^(\[)?([\w$.-]+)\]?(?:\s+(?:-\s*)?([\s\S]+))?$/);
+        if (!match) {
+          warn(`Invalid @formFile "${text}". Expected "@formFile <field name> [description]".`);
+          break;
+        }
+        hints.files = [...(hints.files ?? []), { name: match[2], required: !match[1], description: match[3]?.trim() || undefined }];
         break;
       }
       default:
